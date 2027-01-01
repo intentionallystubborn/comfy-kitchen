@@ -138,3 +138,122 @@ class TestBackendExceptions:
         except NoCapableBackendError as e:
             assert e.func_name == "fake_function_xyz"
             assert isinstance(e.failures, dict)
+
+
+class TestDispatchCache:
+    """Tests for BackendRegistry dispatch validation caching."""
+
+    def test_cache_hit_skips_validation(self, monkeypatch):
+        import sys
+        from comfy_kitchen.constraints import FunctionConstraints, ParamConstraint
+        from comfy_kitchen.registry import BackendRegistry
+
+        reg_mod = sys.modules["comfy_kitchen.registry"]
+
+        reg = BackendRegistry()
+
+        class Mod:
+            @staticmethod
+            def op(**kwargs):
+                return "ok"
+
+        reg.register(
+            "eager",
+            Mod,
+            {"op": FunctionConstraints(params={"x": ParamConstraint(dtypes=frozenset({torch.float32}))})},
+        )
+        calls = 0
+        orig = reg_mod.validate_function_call
+
+        def counted(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig(*args, **kwargs)
+
+        monkeypatch.setattr(reg_mod, "validate_function_call", counted)
+        kw = {"x": torch.zeros(4, dtype=torch.float32)}
+        reg.get_implementation("op", kwargs=kw)
+        assert calls == 1
+        reg.get_implementation("op", kwargs=kw)
+        reg.get_capable_backend("op", kwargs=kw)
+        assert calls == 1
+
+    def test_cache_invalidation_and_override(self):
+        from comfy_kitchen.constraints import FunctionConstraints
+        from comfy_kitchen.registry import BackendRegistry
+
+        reg = BackendRegistry()
+
+        class ModA:
+            @staticmethod
+            def op(**kwargs):
+                return "a"
+
+        class ModB:
+            @staticmethod
+            def op(**kwargs):
+                return "b"
+
+        reg.register("a", ModA, {"op": FunctionConstraints()})
+        reg.register("b", ModB, {"op": FunctionConstraints()})
+        reg.set_priority(["a", "b"])
+
+        kw = {"x": torch.zeros(2, dtype=torch.float32)}
+        assert reg.get_implementation("op", kwargs=kw)() == "a"
+        with reg.use_backend("b"):
+            assert reg.get_implementation("op", kwargs=kw)() == "b"
+        assert reg.get_implementation("op", kwargs=kw)() == "a"
+
+        reg.disable("a")
+        assert reg.get_implementation("op", kwargs=kw)() == "b"
+        reg.enable("a")
+        assert reg.get_implementation("op", kwargs=kw)() == "a"
+
+        reg.set_priority(["b", "a"])
+        assert reg.get_implementation("op", kwargs=kw)() == "b"
+
+        class ModB2:
+            @staticmethod
+            def op(**kwargs):
+                return "b2"
+
+        reg.register("b", ModB2, {"op": FunctionConstraints()})
+        assert reg.get_implementation("op", kwargs=kw)() == "b2"
+
+    def test_cache_key_distinguishes_types_and_never_caches_failures(self):
+        from comfy_kitchen.constraints import FunctionConstraints, ParamConstraint
+        from comfy_kitchen.registry import BackendRegistry
+
+        reg = BackendRegistry()
+
+        class Mod:
+            @staticmethod
+            def op(**kwargs):
+                return "ok"
+
+        reg.register(
+            "eager",
+            Mod,
+            {
+                "op": FunctionConstraints(
+                    params={
+                        "x": ParamConstraint(dtypes=frozenset({torch.float32})),
+                        "flag": ParamConstraint(dtypes=frozenset({bool})),
+                    }
+                )
+            },
+        )
+        assert reg.get_implementation("op", kwargs={"x": torch.zeros(2), "flag": True})() == "ok"
+        with pytest.raises(NoCapableBackendError):
+            reg.get_implementation("op", kwargs={"x": torch.zeros(2), "flag": 1})
+        with pytest.raises(NoCapableBackendError):
+            reg.get_implementation("op", kwargs={"x": torch.zeros(2, dtype=torch.float16), "flag": True})
+        assert reg.get_implementation("op", kwargs={"x": None, "flag": True})() == "ok"
+        assert len(reg._dispatch_cache) == 2
+
+        # Non-contiguous last dim should not collide with contiguous tensor
+        t_contig = torch.zeros(4, 4, dtype=torch.float32)
+        t_noncontig = t_contig.t()
+        reg.get_implementation("op", kwargs={"x": t_contig, "flag": True})
+        reg.get_implementation("op", kwargs={"x": t_noncontig, "flag": True})
+        assert len(reg._dispatch_cache) == 4

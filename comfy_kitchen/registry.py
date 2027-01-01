@@ -16,6 +16,29 @@ from .exceptions import (
 
 logger = logging.getLogger("comfy_kitchen.dispatch")
 
+_DISPATCH_CACHE_MAX = 4096
+_PRIMITIVE_CACHE_TYPES = (int, bool, float, str, torch.dtype)
+
+
+def _kwargs_cache_key(kwargs: Mapping[str, Any]) -> tuple | None:
+    """Build a hashable dispatch-cache key for kwargs, or None if uncacheable."""
+    items = []
+    for k, v in kwargs.items():
+        if v is None:
+            items.append((k, None))
+        elif type(v) is torch.Tensor:
+            last_contig = (v.stride(-1) == 1) if v.ndim else True
+            items.append((k, v.device, v.dtype, v.shape, last_contig))
+        else:
+            tv = type(v)
+            if tv in _PRIMITIVE_CACHE_TYPES:
+                if tv is float and v != v:  # NaN
+                    return None
+                items.append((k, tv, v))
+            else:
+                return None
+    return tuple(items)
+
 
 class BackendRegistry:
     def __init__(self):
@@ -26,6 +49,7 @@ class BackendRegistry:
         self._priority = ["ascend", "cuda", "tilelang", "triton", "eager"]
         self._disabled = set()  # Manually disabled backends
         self._unavailable = {}  # {name: error_message} for failed backends
+        self._dispatch_cache = {}  # {(func_name, backend, override, kwargs_sig): (backend_name, impl)}
         self._lock = threading.Lock()
         self._thread_local = threading.local()
 
@@ -58,6 +82,7 @@ class BackendRegistry:
             for func_name, constraints in capabilities.items():
                 self._constraints[(name, func_name)] = constraints
             self._unavailable.pop(name, None)
+            self._dispatch_cache.clear()
 
     def get_constraints(
         self, backend_name: str, func_name: str
@@ -74,6 +99,7 @@ class BackendRegistry:
         """
         with self._lock:
             self._unavailable[name] = reason
+            self._dispatch_cache.clear()
 
     def disable(self, backend_name: str):
         """Manually disable a backend.
@@ -83,6 +109,7 @@ class BackendRegistry:
         """
         with self._lock:
             self._disabled.add(backend_name)
+            self._dispatch_cache.clear()
 
     def enable(self, backend_name: str):
         """Re-enable a previously disabled backend.
@@ -92,6 +119,7 @@ class BackendRegistry:
         """
         with self._lock:
             self._disabled.discard(backend_name)
+            self._dispatch_cache.clear()
 
     def selection_state(self) -> tuple:
         """Everything backend selection depends on besides the call itself:
@@ -111,6 +139,7 @@ class BackendRegistry:
         """
         with self._lock:
             self._priority = list(priority_list)
+            self._dispatch_cache.clear()
 
     def is_available(self, backend_name: str) -> bool:
         """Check if backend is available and not disabled.
@@ -207,9 +236,25 @@ class BackendRegistry:
         """
         failures: dict[str, str] = {}
         validate = bool(kwargs)  # Skip validation if kwargs is empty/None
+        override = getattr(self._thread_local, "backend_override", None)
+        cache_key = None
+        if validate:
+            sig = _kwargs_cache_key(kwargs)
+            if sig is not None:
+                cache_key = (func_name, None, override, sig)
+                cached = self._dispatch_cache.get(cache_key)
+                if cached is not None:
+                    return cached[0]
+
+        def _remember(selected: str) -> str:
+            if cache_key is not None:
+                cache = self._dispatch_cache
+                if len(cache) >= _DISPATCH_CACHE_MAX:
+                    cache.clear()
+                cache[cache_key] = (selected, getattr(self._backends[selected], func_name))
+            return selected
 
         # Check for thread-local override first
-        override = getattr(self._thread_local, "backend_override", None)
         if override:
             if not self.is_available(override):
                 failures[override] = "not available"
@@ -219,7 +264,7 @@ class BackendRegistry:
                 result = self.validate_backend_for_call(override, func_name, kwargs)
                 if result.success:
                     logger.debug("Backend %s selected for %s (override)", override, func_name)
-                    return override
+                    return _remember(override)
                 failures[override] = f"{result.failed_param}: {result.failure_reason}"
             else:
                 logger.debug("Backend %s selected for %s (override)", override, func_name)
@@ -239,7 +284,7 @@ class BackendRegistry:
                     continue
 
             logger.debug("Backend %s selected for %s", backend_name, func_name)
-            return backend_name
+            return _remember(backend_name)
 
         raise NoCapableBackendError(func_name, failures)
 
@@ -264,6 +309,16 @@ class BackendRegistry:
             BackendNotImplementedError: If explicit backend doesn't implement function
             NoCapableBackendError: If no backend can handle the call
         """
+        override = getattr(self._thread_local, "backend_override", None)
+        cache_key = None
+        if kwargs:
+            sig = _kwargs_cache_key(kwargs)
+            if sig is not None:
+                cache_key = (func_name, backend, override, sig)
+                cached = self._dispatch_cache.get(cache_key)
+                if cached is not None:
+                    return cached[1]
+
         if backend:
             if backend not in self._backends:
                 raise BackendNotFoundError(backend, self._unavailable.get(backend, "not registered"))
@@ -275,7 +330,13 @@ class BackendRegistry:
                 result = self.validate_backend_for_call(backend, func_name, kwargs)
                 if not result.success:
                     raise NoCapableBackendError(func_name, {backend: f"{result.failed_param}: {result.failure_reason}"})
-            return getattr(self._backends[backend], func_name)
+            impl = getattr(self._backends[backend], func_name)
+            if cache_key is not None:
+                cache = self._dispatch_cache
+                if len(cache) >= _DISPATCH_CACHE_MAX:
+                    cache.clear()
+                cache[cache_key] = (backend, impl)
+            return impl
 
         selected_backend = self.get_capable_backend(func_name, kwargs)
         return getattr(self._backends[selected_backend], func_name)
