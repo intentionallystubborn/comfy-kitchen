@@ -5734,6 +5734,151 @@ void rms_rope_ptr(
         reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
+bool cutlass_int8_dequant_ptr(
+    uintptr_t a,
+    uintptr_t b,
+    uintptr_t xs,
+    uintptr_t ws,
+    uintptr_t bias,
+    uintptr_t d,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int out_dtype_code,
+    uintptr_t stream_ptr) {
+    if (out_dtype_code < 0 || out_dtype_code > 2) {
+        throw std::runtime_error("cutlass_int8_dequant_ptr: out_dtype_code must be 0 (fp32), 1 (fp16), or 2 (bf16)");
+    }
+    return launch_cutlass_int8_dequant(
+        reinterpret_cast<const void*>(a),
+        reinterpret_cast<const void*>(b),
+        reinterpret_cast<const float*>(xs),
+        reinterpret_cast<const float*>(ws),
+        bias != 0 ? reinterpret_cast<const void*>(bias) : nullptr,
+        reinterpret_cast<void*>(d),
+        M, N, K, out_dtype_code,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+bool cutlass_int8_dequant_residual_ptr(
+    uintptr_t a,
+    uintptr_t b,
+    uintptr_t xs,
+    uintptr_t ws,
+    uintptr_t bias,
+    uintptr_t rscale,
+    uintptr_t resid,
+    uintptr_t d,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int out_dtype_code,
+    uintptr_t stream_ptr) {
+    if (out_dtype_code < 0 || out_dtype_code > 2) {
+        throw std::runtime_error("cutlass_int8_dequant_residual_ptr: out_dtype_code must be 0 (fp32), 1 (fp16), or 2 (bf16)");
+    }
+    return launch_cutlass_int8_dequant_residual(
+        reinterpret_cast<const void*>(a),
+        reinterpret_cast<const void*>(b),
+        reinterpret_cast<const float*>(xs),
+        reinterpret_cast<const float*>(ws),
+        bias != 0 ? reinterpret_cast<const void*>(bias) : nullptr,
+        reinterpret_cast<const void*>(rscale),
+        reinterpret_cast<const void*>(resid),
+        reinterpret_cast<void*>(d),
+        M, N, K, out_dtype_code,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+bool cutlass_int8_dequant_scalar_ptr(
+    uintptr_t a,
+    uintptr_t b,
+    uintptr_t xs,
+    uintptr_t ws,
+    uintptr_t bias,
+    uintptr_t d,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    uintptr_t stream_ptr) {
+    return launch_cutlass_int8_dequant_scalar(
+        reinterpret_cast<const void*>(a),
+        reinterpret_cast<const void*>(b),
+        reinterpret_cast<const float*>(xs),
+        reinterpret_cast<const float*>(ws),
+        bias != 0 ? reinterpret_cast<const void*>(bias) : nullptr,
+        reinterpret_cast<void*>(d),
+        M, N, K,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+bool cutlass_fp16_linear_ptr(
+    uintptr_t a,
+    uintptr_t b,
+    uintptr_t bias,
+    uintptr_t d,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    uintptr_t stream_ptr) {
+    return launch_cutlass_fp16_linear(
+        reinterpret_cast<const void*>(a),
+        reinterpret_cast<const void*>(b),
+        bias != 0 ? reinterpret_cast<const void*>(bias) : nullptr,
+        reinterpret_cast<void*>(d),
+        M, N, K,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+bool cutlass_fp16_linear_residual_ptr(
+    uintptr_t a,
+    uintptr_t b,
+    uintptr_t bias,
+    uintptr_t rscale,
+    uintptr_t resid,
+    uintptr_t d,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    uintptr_t stream_ptr) {
+    return launch_cutlass_fp16_linear_residual(
+        reinterpret_cast<const void*>(a),
+        reinterpret_cast<const void*>(b),
+        bias != 0 ? reinterpret_cast<const void*>(bias) : nullptr,
+        reinterpret_cast<const void*>(rscale),
+        reinterpret_cast<const void*>(resid),
+        reinterpret_cast<void*>(d),
+        M, N, K,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void quantize_int8_rowwise_convrot64_ptr(
+    uintptr_t input,
+    uintptr_t output,
+    uintptr_t scales,
+    int64_t M,
+    int64_t K,
+    int group_size,
+    int input_dtype_code,
+    bool stochastic,
+    int act_code,
+    uint64_t seed,
+    uintptr_t act_weight,
+    float act_eps,
+    uintptr_t stream_ptr) {
+    if (input_dtype_code < 0 || input_dtype_code > 2) {
+        throw std::runtime_error("Unsupported input dtype for INT8 rowwise convrot64 quantization");
+    }
+    launch_quantize_int8_rowwise_convrot64_kernel(
+        reinterpret_cast<const void*>(input),
+        reinterpret_cast<void*>(output),
+        reinterpret_cast<void*>(scales),
+        M, K, group_size, input_dtype_code, stochastic, act_code, seed,
+        act_weight != 0 ? reinterpret_cast<const void*>(act_weight) : nullptr,
+        act_eps,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
 NB_MODULE(_C, m) {
     m.doc() = "comfy_kitchen CUDA kernels - nanobind + DLPack interface (NO PyTorch C++ dependencies)";
     register_int8_decode(m);
@@ -5756,6 +5901,12 @@ NB_MODULE(_C, m) {
     m.def("na3d_ptr", &na3d_ptr);
     m.def("apply_rope_ptr", &apply_rope_ptr);
     m.def("rms_rope_ptr", &rms_rope_ptr);
+    m.def("cutlass_int8_dequant_ptr", &cutlass_int8_dequant_ptr);
+    m.def("cutlass_int8_dequant_residual_ptr", &cutlass_int8_dequant_residual_ptr);
+    m.def("cutlass_int8_dequant_scalar_ptr", &cutlass_int8_dequant_scalar_ptr);
+    m.def("cutlass_fp16_linear_ptr", &cutlass_fp16_linear_ptr);
+    m.def("cutlass_fp16_linear_residual_ptr", &cutlass_fp16_linear_residual_ptr);
+    m.def("quantize_int8_rowwise_convrot64_ptr", &quantize_int8_rowwise_convrot64_ptr);
     
     m.def("quantize_per_tensor_fp8", &quantize_per_tensor_fp8,
           "Quantize to FP8 using nanobind ndarrays",

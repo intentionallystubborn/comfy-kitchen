@@ -2258,22 +2258,51 @@ def fp16_linear(
     resid_2d = residual
     if residual is not None and (residual.shape != (m, n) or not residual.is_contiguous()):
         resid_2d = residual.reshape(m, n).contiguous()
-    if resid_2d is None or not _C.cutlass_fp16_linear_residual(
-        _wrap_for_dlpack(x_2d),
-        _wrap_for_dlpack(weight),
-        _wrap_for_dlpack(bias_arg),
-        _wrap_for_dlpack(_gemm_vector_arg(residual_scale, x.device, torch.float16)),
-        _wrap_for_dlpack(resid_2d),
-        _wrap_for_dlpack(out),
-        stream_ptr,
-    ):
-        ok = _C.cutlass_fp16_linear(
-            _wrap_for_dlpack(x_2d),
-            _wrap_for_dlpack(weight),
-            _wrap_for_dlpack(bias_arg),
-            _wrap_for_dlpack(out),
-            stream_ptr,
-        )
+    k = x_2d.shape[1]
+    has_bias = bias is not None
+    if resid_2d is not None:
+        rscale_arg = _gemm_vector_arg(residual_scale, x.device, torch.float16)
+        if _can_use_raw_ptr(x_2d, weight, bias_arg, rscale_arg, resid_2d, out):
+            fused_ok = _C.cutlass_fp16_linear_residual_ptr(
+                x_2d.data_ptr(),
+                weight.data_ptr(),
+                bias_arg.data_ptr() if has_bias else 0,
+                rscale_arg.data_ptr(),
+                resid_2d.data_ptr(),
+                out.data_ptr(),
+                m, n, k,
+                stream_ptr,
+            )
+        else:
+            fused_ok = _C.cutlass_fp16_linear_residual(
+                _wrap_for_dlpack(x_2d),
+                _wrap_for_dlpack(weight),
+                _wrap_for_dlpack(bias_arg),
+                _wrap_for_dlpack(rscale_arg),
+                _wrap_for_dlpack(resid_2d),
+                _wrap_for_dlpack(out),
+                stream_ptr,
+            )
+    else:
+        fused_ok = False
+    if not fused_ok:
+        if _can_use_raw_ptr(x_2d, weight, bias_arg, out):
+            ok = _C.cutlass_fp16_linear_ptr(
+                x_2d.data_ptr(),
+                weight.data_ptr(),
+                bias_arg.data_ptr() if has_bias else 0,
+                out.data_ptr(),
+                m, n, k,
+                stream_ptr,
+            )
+        else:
+            ok = _C.cutlass_fp16_linear(
+                _wrap_for_dlpack(x_2d),
+                _wrap_for_dlpack(weight),
+                _wrap_for_dlpack(bias_arg),
+                _wrap_for_dlpack(out),
+                stream_ptr,
+            )
         if not ok:
             out = torch.nn.functional.linear(x_2d, weight, bias)
         out = _apply_residual(out, resid_2d, residual_scale)
@@ -2503,18 +2532,36 @@ def int8_linear(
             x_scale = torch.empty((m, 1), dtype=torch.float32, device=x.device)
             act_weight_arg = _act_weight_arg(
                 input_act, input_act_weight, x.device, x_2d.dtype)
-            _C.quantize_int8_rowwise_convrot64(
-                _wrap_for_dlpack(x_2d),
-                _wrap_for_dlpack(x_qdata),
-                _wrap_for_dlpack(x_scale),
-                convrot_groupsize,
-                False,
-                _input_act_code(input_act),
-                0,
-                _wrap_for_dlpack(act_weight_arg),
-                float(input_act_eps),
-                stream_ptr,
-            )
+            act_code = _input_act_code(input_act)
+            if _can_use_raw_ptr(x_2d, x_qdata, x_scale, act_weight_arg):
+                _C.quantize_int8_rowwise_convrot64_ptr(
+                    x_2d.data_ptr(),
+                    x_qdata.data_ptr(),
+                    x_scale.data_ptr(),
+                    m,
+                    k,
+                    convrot_groupsize,
+                    DTYPE_TO_CODE[x_2d.dtype],
+                    False,
+                    act_code,
+                    0,
+                    act_weight_arg.data_ptr() if act_weight_arg.numel() > 0 else 0,
+                    float(input_act_eps),
+                    stream_ptr,
+                )
+            else:
+                _C.quantize_int8_rowwise_convrot64(
+                    _wrap_for_dlpack(x_2d),
+                    _wrap_for_dlpack(x_qdata),
+                    _wrap_for_dlpack(x_scale),
+                    convrot_groupsize,
+                    False,
+                    act_code,
+                    0,
+                    _wrap_for_dlpack(act_weight_arg),
+                    float(input_act_eps),
+                    stream_ptr,
+                )
         elif _should_use_convrot_fused_kernel(x_2d, k, convrot_groupsize):
             # Fused single-kernel rotation + row-wise quant (no bf16 HBM round-trip).
             x_qdata, x_scale = quantize_int8_rowwise_convrot(x_2d, convrot_groupsize)
@@ -2634,6 +2681,7 @@ def int8_linear(
             return _finish(turing_out)
 
     used_cutlass = False
+    has_bias = bias is not None
     if (
         _HAS_CUTLASS
         and not _DISABLE_CUTLASS_INT8
@@ -2645,15 +2693,27 @@ def int8_linear(
         and _cuda_device_capability(x_qdata.get_device()) in ((9, 0), (10, 0))
         and hasattr(_C, "cutlass_int8_dequant_scalar")
     ):
-        used_cutlass = _C.cutlass_int8_dequant_scalar(
-            _wrap_for_dlpack(x_qdata),
-            _wrap_for_dlpack(weight),
-            _wrap_for_dlpack(x_scale),
-            _wrap_for_dlpack(weight_scale),
-            _wrap_for_dlpack(bias_arg),
-            _wrap_for_dlpack(out),
-            stream_ptr,
-        )
+        if _can_use_raw_ptr(x_qdata, weight, x_scale, weight_scale, bias_arg, out):
+            used_cutlass = _C.cutlass_int8_dequant_scalar_ptr(
+                x_qdata.data_ptr(),
+                weight.data_ptr(),
+                x_scale.data_ptr(),
+                weight_scale.data_ptr(),
+                bias_arg.data_ptr() if has_bias else 0,
+                out.data_ptr(),
+                m, n, k,
+                stream_ptr,
+            )
+        else:
+            used_cutlass = _C.cutlass_int8_dequant_scalar(
+                _wrap_for_dlpack(x_qdata),
+                _wrap_for_dlpack(weight),
+                _wrap_for_dlpack(x_scale),
+                _wrap_for_dlpack(weight_scale),
+                _wrap_for_dlpack(bias_arg),
+                _wrap_for_dlpack(out),
+                stream_ptr,
+            )
     prefer_cublas_fallback = _prefer_cublas_int8_fallback(
         m,
         n,
@@ -2676,30 +2736,59 @@ def int8_linear(
             if not _aligned16(resid_2d):
                 resid_2d = None
         if resid_2d is not None:
-            used_cutlass = _C.cutlass_int8_dequant_residual(
-                _wrap_for_dlpack(x_qdata),
-                _wrap_for_dlpack(weight),
-                _wrap_for_dlpack(x_scale),
-                _wrap_for_dlpack(ws_cutlass),
-                _wrap_for_dlpack(bias_arg),
-                _wrap_for_dlpack(_gemm_vector_arg(residual_scale, x.device, out_dtype)),
-                _wrap_for_dlpack(resid_2d),
-                _wrap_for_dlpack(out),
-                output_dtype_code,
-                stream_ptr,
-            )
+            rscale_arg = _gemm_vector_arg(residual_scale, x.device, out_dtype)
+            if _can_use_raw_ptr(x_qdata, weight, x_scale, ws_cutlass, bias_arg, rscale_arg, resid_2d, out):
+                used_cutlass = _C.cutlass_int8_dequant_residual_ptr(
+                    x_qdata.data_ptr(),
+                    weight.data_ptr(),
+                    x_scale.data_ptr(),
+                    ws_cutlass.data_ptr(),
+                    bias_arg.data_ptr() if has_bias else 0,
+                    rscale_arg.data_ptr(),
+                    resid_2d.data_ptr(),
+                    out.data_ptr(),
+                    m, n, k,
+                    output_dtype_code,
+                    stream_ptr,
+                )
+            else:
+                used_cutlass = _C.cutlass_int8_dequant_residual(
+                    _wrap_for_dlpack(x_qdata),
+                    _wrap_for_dlpack(weight),
+                    _wrap_for_dlpack(x_scale),
+                    _wrap_for_dlpack(ws_cutlass),
+                    _wrap_for_dlpack(bias_arg),
+                    _wrap_for_dlpack(rscale_arg),
+                    _wrap_for_dlpack(resid_2d),
+                    _wrap_for_dlpack(out),
+                    output_dtype_code,
+                    stream_ptr,
+                )
             fused_residual_done = used_cutlass
         if not used_cutlass:
-            used_cutlass = _C.cutlass_int8_dequant(
-                _wrap_for_dlpack(x_qdata),
-                _wrap_for_dlpack(weight),
-                _wrap_for_dlpack(x_scale),
-                _wrap_for_dlpack(ws_cutlass),
-                _wrap_for_dlpack(bias_arg),
-                _wrap_for_dlpack(out),
-                output_dtype_code,
-                stream_ptr,
-            )
+            if _can_use_raw_ptr(x_qdata, weight, x_scale, ws_cutlass, bias_arg, out):
+                used_cutlass = _C.cutlass_int8_dequant_ptr(
+                    x_qdata.data_ptr(),
+                    weight.data_ptr(),
+                    x_scale.data_ptr(),
+                    ws_cutlass.data_ptr(),
+                    bias_arg.data_ptr() if has_bias else 0,
+                    out.data_ptr(),
+                    m, n, k,
+                    output_dtype_code,
+                    stream_ptr,
+                )
+            else:
+                used_cutlass = _C.cutlass_int8_dequant(
+                    _wrap_for_dlpack(x_qdata),
+                    _wrap_for_dlpack(weight),
+                    _wrap_for_dlpack(x_scale),
+                    _wrap_for_dlpack(ws_cutlass),
+                    _wrap_for_dlpack(bias_arg),
+                    _wrap_for_dlpack(out),
+                    output_dtype_code,
+                    stream_ptr,
+                )
     if not used_cutlass:
         # Fallback: cuBLAS int8 GEMM (int32) + separate dequant kernel.
         out_int32 = _cublas_int8_mm(x_qdata, weight, stream_ptr)
