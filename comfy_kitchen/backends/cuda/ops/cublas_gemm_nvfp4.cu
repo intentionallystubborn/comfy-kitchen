@@ -22,8 +22,10 @@
 #include <cuda_runtime_api.h>
 #include <stdlib.h>
 #include <cassert>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 #include "utils.cuh"
 #include "../dtype_dispatch.cuh"
@@ -42,23 +44,231 @@ namespace comfy {
 
 namespace {
 
-// Thread-local handle cache to avoid creating/destroying handles repeatedly.
+// Thread-local per-device handle cache to avoid creating/destroying handles repeatedly.
 // This eliminates implicit device synchronization from cublasLtDestroy.
-thread_local cublasLtHandle_t cached_handle = nullptr;
+thread_local std::unordered_map<int, cublasLtHandle_t> cached_handles;
 
-cublasLtHandle_t get_cublas_lt_handle() {
+cublasLtHandle_t get_cublas_lt_handle(int device_id) {
   auto& runtime = CublasLtRuntime::instance();
   if (!runtime.is_available()) {
     throw std::runtime_error("cuBLASLt not available: " + runtime.error_message());
   }
 
-  if (cached_handle == nullptr) {
-    cublasStatus_t status = runtime.cublasLtCreate(&cached_handle);
-    if (status != CUBLAS_STATUS_SUCCESS) {
-      throw std::runtime_error(std::string("cuBLAS handle creation error: ") + std::to_string(status));
-    }
+  auto found = cached_handles.find(device_id);
+  if (found != cached_handles.end()) {
+    return found->second;
   }
-  return cached_handle;
+
+  cublasLtHandle_t handle = nullptr;
+  cublasStatus_t status = runtime.cublasLtCreate(&handle);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    throw std::runtime_error(std::string("cuBLAS handle creation error: ") + std::to_string(status));
+  }
+  cached_handles.emplace(device_id, handle);
+  return handle;
+}
+
+struct Fp4GemmKey {
+  int device_id;
+  int m;
+  int n;
+  int k;
+  int out_dtype_code;
+  bool has_bias;
+  int64_t workspace_size;
+
+  bool operator==(const Fp4GemmKey& other) const {
+    return device_id == other.device_id
+        && m == other.m
+        && n == other.n
+        && k == other.k
+        && out_dtype_code == other.out_dtype_code
+        && has_bias == other.has_bias
+        && workspace_size == other.workspace_size;
+  }
+};
+
+struct Fp4GemmKeyHash {
+  std::size_t operator()(const Fp4GemmKey& key) const {
+    auto mix = [](std::size_t& h, std::size_t v) {
+      h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    std::size_t h = static_cast<std::size_t>(key.device_id);
+    mix(h, static_cast<std::size_t>(key.m));
+    mix(h, static_cast<std::size_t>(key.n));
+    mix(h, static_cast<std::size_t>(key.k));
+    mix(h, static_cast<std::size_t>(key.out_dtype_code));
+    mix(h, static_cast<std::size_t>(key.has_bias));
+    mix(h, static_cast<std::size_t>(key.workspace_size));
+    return h;
+  }
+};
+
+struct CachedFp4GemmPlan {
+  cublasLtMatmulDesc_t operationDesc = nullptr;
+  cublasLtMatrixLayout_t Adesc = nullptr;
+  cublasLtMatrixLayout_t Bdesc = nullptr;
+  cublasLtMatrixLayout_t Cdesc = nullptr;
+  cublasLtMatrixLayout_t Ddesc = nullptr;
+  cublasLtMatmulAlgo_t algo = {};
+  size_t workspace_size = 0;
+};
+
+void destroy_fp4_gemm_plan(CublasLtRuntime& runtime, CachedFp4GemmPlan& plan) {
+  if (plan.Ddesc) runtime.cublasLtMatrixLayoutDestroy(plan.Ddesc);
+  if (plan.Cdesc) runtime.cublasLtMatrixLayoutDestroy(plan.Cdesc);
+  if (plan.Bdesc) runtime.cublasLtMatrixLayoutDestroy(plan.Bdesc);
+  if (plan.Adesc) runtime.cublasLtMatrixLayoutDestroy(plan.Adesc);
+  if (plan.operationDesc) runtime.cublasLtMatmulDescDestroy(plan.operationDesc);
+  plan.Ddesc = nullptr;
+  plan.Cdesc = nullptr;
+  plan.Bdesc = nullptr;
+  plan.Adesc = nullptr;
+  plan.operationDesc = nullptr;
+}
+
+thread_local std::unordered_map<Fp4GemmKey, CachedFp4GemmPlan, Fp4GemmKeyHash> cached_fp4_plans;
+
+CachedFp4GemmPlan& get_fp4_gemm_plan(
+    cublasLtHandle_t ltHandle,
+    int device_id,
+    int m,
+    int n,
+    int k,
+    int D_dtype_code,
+    bool has_bias,
+    int64_t workspace_size,
+    const void* A_decode_scale_ptr,
+    const void* B_decode_scale_ptr,
+    const void* bias_ptr) {
+
+  auto& runtime = CublasLtRuntime::instance();
+  const int64_t ws_bytes = workspace_size > 0 ? workspace_size : 0;
+  const Fp4GemmKey key{device_id, m, n, k, D_dtype_code, has_bias, ws_bytes};
+  auto found = cached_fp4_plans.find(key);
+  if (found != cached_fp4_plans.end()) {
+    return found->second;
+  }
+
+#if CUDA_VERSION < 12090
+  (void)ltHandle;
+  (void)A_decode_scale_ptr;
+  (void)B_decode_scale_ptr;
+  (void)bias_ptr;
+  throw std::runtime_error("NVFP4 cuBLAS GEMM requires CUDA 12.9 or later.");
+#else
+  CachedFp4GemmPlan plan;
+  plan.workspace_size = static_cast<size_t>(ws_bytes);
+  cublasLtMatmulPreference_t preference = nullptr;
+
+  try {
+    CUBLAS_CHECK(runtime.cublasLtMatmulDescCreate(&plan.operationDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+
+    // Setup scaling for A and B (note: in cuBLAS terms, tensor name A and B are swapped).
+    cublasLtMatmulMatrixScale_t A_scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    cublasLtMatmulMatrixScale_t B_scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
+        plan.operationDesc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &A_scale_mode, sizeof(A_scale_mode)));
+    CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
+        plan.operationDesc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &B_scale_mode, sizeof(B_scale_mode)));
+
+    // TN layout: transa = true, transb = false.
+    const cublasOperation_t transa_type = CUBLAS_OP_T;
+    const cublasOperation_t transb_type = CUBLAS_OP_N;
+    CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
+        plan.operationDesc, CUBLASLT_MATMUL_DESC_TRANSA, &transa_type, sizeof(transa_type)));
+    CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
+        plan.operationDesc, CUBLASLT_MATMUL_DESC_TRANSB, &transb_type, sizeof(transb_type)));
+
+    // Set initial scale pointers before heuristic selection so alignment can be validated.
+    CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
+        plan.operationDesc,
+        CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+        &A_decode_scale_ptr,
+        sizeof(A_decode_scale_ptr)));
+    CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
+        plan.operationDesc,
+        CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+        &B_decode_scale_ptr,
+        sizeof(B_decode_scale_ptr)));
+
+    // Keep alpha/beta computation dtype as FP32.
+    cublasDataType_t scale_type = CUDA_R_32F;
+    CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
+        plan.operationDesc, CUBLASLT_MATMUL_DESC_SCALE_TYPE, &scale_type, sizeof(scale_type)));
+
+    // Pointer mode: alpha and beta are device pointers.
+    cublasLtPointerMode_t pointer_mode = CUBLASLT_POINTER_MODE_DEVICE;
+    CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
+        plan.operationDesc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pointer_mode, sizeof(pointer_mode)));
+
+    // Setup epilogue attributes.
+    cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_DEFAULT;
+    if (has_bias) {
+      epilogue = CUBLASLT_EPILOGUE_BIAS;
+      CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
+          plan.operationDesc,
+          CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+          &bias_ptr,
+          sizeof(bias_ptr)));
+    }
+    CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
+        plan.operationDesc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
+
+    // E2M1 FP4 format
+    const cudaDataType_t Atype = CUDA_R_4F_E2M1;
+    const cudaDataType_t Btype = CUDA_R_4F_E2M1;
+    const cudaDataType_t Dtype = comfy::dtype_code_to_cuda_type(D_dtype_code);
+
+    const int lda = k, ldb = k, ldc = m, ldd = m;
+    CUBLAS_CHECK(runtime.cublasLtMatrixLayoutCreate(&plan.Adesc, Atype, k, m, lda));
+    CUBLAS_CHECK(runtime.cublasLtMatrixLayoutCreate(&plan.Bdesc, Btype, k, n, ldb));
+    CUBLAS_CHECK(runtime.cublasLtMatrixLayoutCreate(&plan.Cdesc, Dtype, m, n, ldc));
+    CUBLAS_CHECK(runtime.cublasLtMatrixLayoutCreate(&plan.Ddesc, Dtype, m, n, ldd));
+
+    CUBLAS_CHECK(runtime.cublasLtMatmulPreferenceCreate(&preference));
+    CUBLAS_CHECK(runtime.cublasLtMatmulPreferenceSetAttribute(
+        preference,
+        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        &plan.workspace_size,
+        sizeof(plan.workspace_size)));
+
+    cublasLtMatmulHeuristicResult_t heuristicResult = {};
+    int returnedResults = 0;
+    const auto status = runtime.cublasLtMatmulAlgoGetHeuristic(
+        ltHandle,
+        plan.operationDesc,
+        plan.Adesc,
+        plan.Bdesc,
+        plan.Cdesc,
+        plan.Ddesc,
+        preference,
+        1,
+        &heuristicResult,
+        &returnedResults);
+
+    CUBLAS_CHECK(runtime.cublasLtMatmulPreferenceDestroy(preference));
+    preference = nullptr;
+
+    if (status == CUBLAS_STATUS_NOT_SUPPORTED) {
+      throw std::runtime_error("Unable to find suitable cuBLAS GEMM algorithm");
+    }
+    if (status != CUBLAS_STATUS_SUCCESS) {
+      throw std::runtime_error(std::string("cuBLAS error: ") + std::to_string(status));
+    }
+    if (returnedResults == 0) {
+      throw std::runtime_error("Unable to find any suitable algorithms");
+    }
+
+    plan.algo = heuristicResult.algo;
+    auto inserted = cached_fp4_plans.emplace(key, plan);
+    return inserted.first->second;
+  } catch (...) {
+    if (preference) runtime.cublasLtMatmulPreferenceDestroy(preference);
+    destroy_fp4_gemm_plan(runtime, plan);
+    throw;
+  }
+#endif
 }
 
 void cublas_gemm_blockwise_fp4_impl(
@@ -85,7 +295,9 @@ void cublas_gemm_blockwise_fp4_impl(
     int math_sm_count,
     const float* alpha_ptr,  // Host or device pointer depending on pointer mode
     cudaStream_t stream) {
-  
+  (void)grad;
+  (void)math_sm_count;
+
   // Get the runtime instance for all cuBLAS calls
   auto& runtime = CublasLtRuntime::instance();
   if (!runtime.is_available()) {
@@ -104,10 +316,10 @@ void cublas_gemm_blockwise_fp4_impl(
 
   // m, k, n here are for cuBLAS column major layout
   // this is different with the M N K notation in torch, which is row major layout
-  const int m = transa ? A_rows : A_cols;
+  const int m = static_cast<int>(transa ? A_rows : A_cols);
   // Two fp4 values are packed into one fp8 value, so k is doubled
-  const int k = (transa ? A_cols : A_rows) * 2;
-  const int n = transb ? B_cols : B_rows;
+  const int k = static_cast<int>((transa ? A_cols : A_rows) * 2);
+  const int n = static_cast<int>(transb ? B_cols : B_rows);
 
   // Handle case where inputs are empty.
   if (m == 0 || n == 0 || k == 0) {
@@ -123,166 +335,70 @@ void cublas_gemm_blockwise_fp4_impl(
     throw std::runtime_error("D shape mismatch");
   }
 
-  int lda = k, ldb = k, ldc = m, ldd = m;
+  const bool has_bias = (bias_ptr != nullptr && bias_size != 0);
+  if (has_bias && bias_size != m) {
+    throw std::runtime_error("bias must have size matching m dimension");
+  }
 
-  float* beta_ptr = accumulate ? GetScalarOne() : GetScalarZero();
+  int device_id = 0;
+  if (cudaGetDevice(&device_id) != cudaSuccess) {
+    throw std::runtime_error("Failed to query current CUDA device");
+  }
 
-  cublasLtHandle_t ltHandle = get_cublas_lt_handle();
+  cublasLtHandle_t ltHandle = get_cublas_lt_handle(device_id);
+  CachedFp4GemmPlan& plan = get_fp4_gemm_plan(
+      ltHandle,
+      device_id,
+      m,
+      n,
+      k,
+      D_dtype_code,
+      has_bias,
+      workspace_size,
+      A_decode_scale_ptr,
+      B_decode_scale_ptr,
+      bias_ptr);
 
-  // variable to store heuristic result
-  int returnedResults = 0;
-  cublasLtMatmulHeuristicResult_t heuristicResult = {};
-
-  // Create operation descriptor
-  cublasLtMatmulDesc_t operationDesc = nullptr;
-  CUBLAS_CHECK(runtime.cublasLtMatmulDescCreate(&operationDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-
-#if CUDA_VERSION >= 12090
-  // Setup scaling for A and B
-  cublasLtMatmulMatrixScale_t A_scale_mode, B_scale_mode;
-  // Note: in cuBLAS term, tensor name A and B are swapped.
-  A_scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-  B_scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+  // Update per-call device pointers on the cached operation descriptor.
   CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
-      operationDesc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &A_scale_mode, sizeof(A_scale_mode)));
-  CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
-      operationDesc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &B_scale_mode, sizeof(B_scale_mode)));
-#else
-  throw std::runtime_error("NVFP4 cuBLAS GEMM requires CUDA 12.9 or later.");
-#endif
-
-  // setup transa and transb (for TN only, transa is true, transb is false)
-  // Suppose in fwd pass, A is weight, B is input, D is output
-  // transa true: A as weight tensor, with torch shape N x K is a transposed tensor
-  // transb false: B as input tensor, with torch shape M x K is a non-transposed tensor
-  const cublasOperation_t transa_type = transa ? CUBLAS_OP_T : CUBLAS_OP_N;
-  const cublasOperation_t transb_type = transb ? CUBLAS_OP_T : CUBLAS_OP_N;
-  CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
-      operationDesc, CUBLASLT_MATMUL_DESC_TRANSA, &transa_type, sizeof(transa_type)));
-  CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
-      operationDesc, CUBLASLT_MATMUL_DESC_TRANSB, &transb_type, sizeof(transb_type)));
-
-  // E2M1 FP4 format
-  const cudaDataType_t Atype = CUDA_R_4F_E2M1;
-  const cudaDataType_t Btype = CUDA_R_4F_E2M1;
-  const cudaDataType_t Dtype = comfy::dtype_code_to_cuda_type(D_dtype_code);
-
-  CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
-      operationDesc,
+      plan.operationDesc,
       CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
       &A_decode_scale_ptr,
       sizeof(A_decode_scale_ptr)));
   CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
-      operationDesc,
+      plan.operationDesc,
       CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
       &B_decode_scale_ptr,
       sizeof(B_decode_scale_ptr)));
-
-  // make sure alpha beta computation dtype remains fp32 by CUBLASLT_MATMUL_DESC_SCALE_TYPE
-  cublasDataType_t scale_type = CUDA_R_32F;
-  CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
-      operationDesc, CUBLASLT_MATMUL_DESC_SCALE_TYPE, &scale_type, sizeof(scale_type)));
-
-  // Set pointer mode: alpha and beta must both be device pointers
-  // beta comes from GetScalarOne/Zero which returns device pointers
-  // alpha_ptr must also be a device pointer
-  cublasLtPointerMode_t pointer_mode = CUBLASLT_POINTER_MODE_DEVICE;
-  CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
-      operationDesc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pointer_mode, sizeof(pointer_mode)));
-
-  // Setup mat layout descriptors
-  cublasLtMatrixLayout_t Adesc = nullptr, Bdesc = nullptr, Cdesc = nullptr, Ddesc = nullptr;
-  CUBLAS_CHECK(runtime.cublasLtMatrixLayoutCreate(
-      &Adesc, Atype, transa_type == CUBLAS_OP_N ? m : k, transa_type == CUBLAS_OP_N ? k : m, lda));
-  CUBLAS_CHECK(runtime.cublasLtMatrixLayoutCreate(
-      &Bdesc, Btype, transb_type == CUBLAS_OP_N ? k : n, transb_type == CUBLAS_OP_N ? n : k, ldb));
-
-  CUBLAS_CHECK(runtime.cublasLtMatrixLayoutCreate(&Cdesc, Dtype, m, n, ldc));
-  CUBLAS_CHECK(runtime.cublasLtMatrixLayoutCreate(&Ddesc, Dtype, m, n, ldd));
-
-  // setup epilogue attributes
-  cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_DEFAULT;
-  // If bias is provided, add it via cuBLASLt epilogue. Bias is expected to be length m (rows of
-  // column-major D, which corresponds to output feature dimension N in row-major view).
-  if (bias_ptr != nullptr && bias_size != 0) {
-    if (!(bias_size == m)) {
-      throw std::runtime_error("bias must have size matching m dimension");
-    }
-    epilogue = CUBLASLT_EPILOGUE_BIAS;
+  if (has_bias) {
     CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
-        operationDesc,
+        plan.operationDesc,
         CUBLASLT_MATMUL_DESC_BIAS_POINTER,
         &bias_ptr,
         sizeof(bias_ptr)));
   }
-  CUBLAS_CHECK(runtime.cublasLtMatmulDescSetAttribute(
-      operationDesc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
 
-  // setup preference attributes
-  cublasLtMatmulPreference_t preference = nullptr;
-  CUBLAS_CHECK(runtime.cublasLtMatmulPreferenceCreate(&preference));
-
-  CUBLAS_CHECK(runtime.cublasLtMatmulPreferenceSetAttribute(
-      preference,
-      CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-      &workspace_size,
-      sizeof(workspace_size)));
-
-  // get heuristic result
-  const auto status = runtime.cublasLtMatmulAlgoGetHeuristic(
-      ltHandle,
-      operationDesc,
-      Adesc,
-      Bdesc,
-      Cdesc,
-      Ddesc,
-      preference,
-      1,
-      &heuristicResult,
-      &returnedResults);
-
-  if (status == CUBLAS_STATUS_NOT_SUPPORTED) {
-    throw std::runtime_error("Unable to find suitable cuBLAS GEMM algorithm");
-  }
-  if (status != CUBLAS_STATUS_SUCCESS) {
-    throw std::runtime_error(std::string("cuBLAS error: ") + std::to_string(status));
-  }
-  
-  if (returnedResults == 0) {
-    throw std::runtime_error("Unable to find any suitable algorithms");
-  }
+  float* beta_ptr = accumulate ? GetScalarOne() : GetScalarZero();
 
   CUBLAS_CHECK(runtime.cublasLtMatmul(
       ltHandle,
-      operationDesc,
+      plan.operationDesc,
       alpha_ptr,
       A_ptr,
-      Adesc,
+      plan.Adesc,
       B_ptr,
-      Bdesc,
+      plan.Bdesc,
       beta_ptr,
       D_ptr,
-      Cdesc,
+      plan.Cdesc,
       D_ptr,
-      Ddesc,
-      &heuristicResult.algo,
+      plan.Ddesc,
+      &plan.algo,
       workspace_ptr,
-      workspace_size,
+      plan.workspace_size,
       stream));
-  if (preference)
-    CUBLAS_CHECK(runtime.cublasLtMatmulPreferenceDestroy(preference));
-  if (Ddesc)
-    CUBLAS_CHECK(runtime.cublasLtMatrixLayoutDestroy(Ddesc));
-  if (Cdesc)
-    CUBLAS_CHECK(runtime.cublasLtMatrixLayoutDestroy(Cdesc));
-  if (Bdesc)
-    CUBLAS_CHECK(runtime.cublasLtMatrixLayoutDestroy(Bdesc));
-  if (Adesc)
-    CUBLAS_CHECK(runtime.cublasLtMatrixLayoutDestroy(Adesc));
-  if (operationDesc)
-    CUBLAS_CHECK(runtime.cublasLtMatmulDescDestroy(operationDesc));
 
-  // ltHandle is cached and reused, so no destruction is needed here.
+  // ltHandle and plan are cached and reused, so no destruction is needed here.
 }
 
 } // anonymous namespace
