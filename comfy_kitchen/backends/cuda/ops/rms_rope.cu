@@ -563,7 +563,7 @@ inline bool try_fast_rope(const void *q, const void *k, const void *freqs,
       !(tokens & (tokens - 1)) &&
       batch * heads * tokens >= 32768 &&
       (sm == 90 || ((sm == 103 || sm == 120) && !bnhd && (sm != 120 || heads >= 16)));
-  if (!legacy && sm != 90 && sm != 100 && sm != 103 &&
+  if (!legacy && sm != 80 && sm != 86 && sm != 90 && sm != 100 && sm != 103 &&
       !((sm == 89 || sm == 120) && heads >= 8 && !bnhd &&
         head_dim >= 128 && tokens >= (sm == 89 ? 65536 : 32768)) &&
       !(sm == 120 && head_dim == 64 && heads >= 16 && tokens >= 32768))
@@ -971,7 +971,7 @@ extern "C" bool try_launch_rope_gqa(const void *q, const void *k, const void *fr
       !aligned_to(q, 16) || !aligned_to(k, 16) || !aligned_to(freqs, 16) ||
       !aligned_to(oq, 16) || !aligned_to(ok, 16)) return false;
   const int sm = device_sm();
-  if ((sm != 89 && sm != 90 && sm != 100 && sm != 103 && sm != 120) ||
+  if ((sm != 80 && sm != 86 && sm != 89 && sm != 90 && sm != 100 && sm != 103 && sm != 120) ||
       (sm == 89 && N < 65536)) return false;
   auto intersects = [](const void *a, uint64_t as, const void *b, uint64_t bs) {
     auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);

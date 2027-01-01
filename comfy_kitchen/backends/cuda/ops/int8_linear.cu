@@ -199,6 +199,69 @@ __device__ __forceinline__ int block_reduce_sum_i32_t(int v, int* warp_smem, int
     return *block_smem;
 }
 
+template<typename InputType>
+__device__ __forceinline__ float vec_absmax(const InputType* elts) {
+    constexpr int VEC = 16 / sizeof(InputType);
+    if constexpr (std::is_same_v<InputType, __half>) {
+        const __half2* p = reinterpret_cast<const __half2*>(elts);
+        __half2 m = __habs2(p[0]);
+#pragma unroll
+        for (int i = 1; i < VEC / 2; ++i) {
+            m = __hmax2(m, __habs2(p[i]));
+        }
+        return __half2float(__hmax(__low2half(m), __high2half(m)));
+    } else if constexpr (std::is_same_v<InputType, nv_bfloat16>) {
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(elts);
+        __nv_bfloat162 m = __habs2(p[0]);
+#pragma unroll
+        for (int i = 1; i < VEC / 2; ++i) {
+            m = __hmax2(m, __habs2(p[i]));
+        }
+        return __bfloat162float(__hmax(__low2bfloat16(m), __high2bfloat16(m)));
+    } else {
+        float m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < VEC; ++i) {
+            m = fmaxf(m, fabsf(to_float(elts[i])));
+        }
+        return m;
+    }
+}
+
+template<typename InputType, bool STOCHASTIC>
+__device__ __forceinline__ void quantize_store_vec(
+    const InputType* elts,
+    int8_t* dst,
+    int64_t idx_base,
+    float scale_t,
+    uint64_t seed)
+{
+    constexpr int VEC = 16 / sizeof(InputType);
+    union {
+        uint64_t u64;
+        uint32_t u32;
+        int8_t i8[VEC];
+    } packed;
+#pragma unroll
+    for (int i = 0; i < VEC; ++i) {
+        const float scaled = to_float(from_float<InputType>(to_float(elts[i]) / scale_t));
+        float quantized;
+        if constexpr (STOCHASTIC) {
+            const InputType noise = stochastic_rng_value<InputType>(idx_base + i, seed);
+            quantized = floorf(stochastic_sum_to_float<InputType>(scaled, noise));
+        } else {
+            quantized = nearbyintf(scaled);
+        }
+        quantized = fminf(127.0f, fmaxf(-128.0f, quantized));
+        packed.i8[i] = static_cast<int8_t>(quantized);
+    }
+    if constexpr (VEC == 8) {
+        *reinterpret_cast<uint64_t*>(dst) = packed.u64;
+    } else {
+        *reinterpret_cast<uint32_t*>(dst) = packed.u32;
+    }
+}
+
 template<typename InputType, int BLOCK_THREADS, bool STOCHASTIC>
 __global__ void quantize_int8_rowwise_kernel(
     const InputType* __restrict__ x,
@@ -208,16 +271,85 @@ __global__ void quantize_int8_rowwise_kernel(
     uint64_t seed)
 {
     constexpr int kWarps = BLOCK_THREADS / kThreadsPerWarp;
+    constexpr int VEC = 16 / sizeof(InputType);
+    struct alignas(16) VecIn {
+        InputType elts[VEC];
+    };
     __shared__ float warp_smem[kWarps];
     __shared__ float block_smem;
 
     const int row = static_cast<int>(blockIdx.x);
     const int tid = threadIdx.x;
     const int64_t row_offset = static_cast<int64_t>(row) * K;
+    const InputType* __restrict__ x_row = x + row_offset;
+    int8_t* __restrict__ q_row = q + row_offset;
+
+    const bool can_vec = (K % VEC == 0) &&
+                         ((reinterpret_cast<uintptr_t>(x_row) & 15) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(q_row) & (VEC - 1)) == 0);
+
+    if (can_vec) {
+        const int n_vec = K / VEC;
+        const VecIn* __restrict__ x_vec = reinterpret_cast<const VecIn*>(x_row);
+        if (n_vec <= 2 * BLOCK_THREADS) {
+            VecIn x_reg[2];
+            float abs_max = 0.0f;
+            const bool has0 = tid < n_vec;
+            const bool has1 = (tid + BLOCK_THREADS) < n_vec;
+            if (has0) {
+                x_reg[0] = x_vec[tid];
+                abs_max = fmaxf(abs_max, vec_absmax<InputType>(x_reg[0].elts));
+            }
+            if (has1) {
+                x_reg[1] = x_vec[tid + BLOCK_THREADS];
+                abs_max = fmaxf(abs_max, vec_absmax<InputType>(x_reg[1].elts));
+            }
+            abs_max = block_reduce_max_t<kWarps>(abs_max, warp_smem, &block_smem);
+            const float scale = fmaxf(
+                finite_absmax_for_int8_scale<InputType>(abs_max) * (1.0f / 127.0f),
+                1.0e-30f);
+            if (tid == 0) {
+                scales[row] = scale;
+            }
+            const float scale_t = to_float(from_float<InputType>(scale));
+            if (has0) {
+                const int col0 = tid * VEC;
+                quantize_store_vec<InputType, STOCHASTIC>(
+                    x_reg[0].elts, q_row + col0, row_offset + col0, scale_t, seed);
+            }
+            if (has1) {
+                const int col1 = (tid + BLOCK_THREADS) * VEC;
+                quantize_store_vec<InputType, STOCHASTIC>(
+                    x_reg[1].elts, q_row + col1, row_offset + col1, scale_t, seed);
+            }
+            return;
+        }
+
+        float abs_max = 0.0f;
+        for (int v = tid; v < n_vec; v += BLOCK_THREADS) {
+            VecIn xv = x_vec[v];
+            abs_max = fmaxf(abs_max, vec_absmax<InputType>(xv.elts));
+        }
+        abs_max = block_reduce_max_t<kWarps>(abs_max, warp_smem, &block_smem);
+        const float scale = fmaxf(
+            finite_absmax_for_int8_scale<InputType>(abs_max) * (1.0f / 127.0f),
+            1.0e-30f);
+        if (tid == 0) {
+            scales[row] = scale;
+        }
+        const float scale_t = to_float(from_float<InputType>(scale));
+        for (int v = tid; v < n_vec; v += BLOCK_THREADS) {
+            VecIn xv = x_vec[v];
+            const int col = v * VEC;
+            quantize_store_vec<InputType, STOCHASTIC>(
+                xv.elts, q_row + col, row_offset + col, scale_t, seed);
+        }
+        return;
+    }
 
     float abs_max = 0.0f;
     for (int col = tid; col < K; col += blockDim.x) {
-        abs_max = fmaxf(abs_max, fabsf(to_float(x[row_offset + col])));
+        abs_max = fmaxf(abs_max, fabsf(to_float(x_row[col])));
     }
 
     abs_max = block_reduce_max_t<kWarps>(abs_max, warp_smem, &block_smem);
@@ -229,9 +361,10 @@ __global__ void quantize_int8_rowwise_kernel(
         scales[row] = scale;
     }
 
+    const float scale_t = to_float(from_float<InputType>(scale));
     for (int col = tid; col < K; col += blockDim.x) {
         const int64_t idx = row_offset + col;
-        const float scaled = quant_div_to_float<InputType>(x[idx], scale);
+        const float scaled = to_float(from_float<InputType>(to_float(x_row[col]) / scale_t));
         float quantized;
         if constexpr (STOCHASTIC) {
             const InputType noise = stochastic_rng_value<InputType>(idx, seed);
@@ -240,7 +373,7 @@ __global__ void quantize_int8_rowwise_kernel(
             quantized = nearbyintf(scaled);
         }
         quantized = fminf(127.0f, fmaxf(-128.0f, quantized));
-        q[idx] = static_cast<int8_t>(quantized);
+        q_row[col] = static_cast<int8_t>(quantized);
     }
 }
 

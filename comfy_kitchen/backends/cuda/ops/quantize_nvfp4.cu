@@ -22,11 +22,44 @@
 
 namespace comfy {
 namespace {
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000)
+__device__ __forceinline__ float e2m1_to_float_fast(uint32_t nib) {
+  const uint32_t sign = (nib & 8u) << 28;
+  const uint32_t mag = nib & 7u;
+  const uint32_t exp_mant =
+      (mag == 0u) ? 0u : ((mag == 1u) ? 0x3f000000u : (0x3f000000u + (mag << 22)));
+  return __uint_as_float(sign | exp_mant);
+}
+
+__device__ __forceinline__ uint32_t float_to_e2m1_rn(float x) {
+  const uint32_t sign = (__float_as_uint(x) >> 28) & 8u;
+  const float ax = fabsf(x);
+  const uint32_t mag = (ax > 0.25f) + (ax >= 0.75f) + (ax > 1.25f) +
+                       (ax >= 1.75f) + (ax > 2.5f) + (ax >= 3.5f) + (ax > 5.0f);
+  return sign | mag;
+}
+#endif
+
+template <bool HiFirst>
+__device__ __forceinline__ __nv_fp4x2_storage_t float2_to_fp4x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  return __nv_cvt_float2_to_fp4x2(HiFirst ? make_float2(b, a) : make_float2(a, b),
+                                  __NV_E2M1, cudaRoundNearest);
+#else
+  const uint32_t qa = float_to_e2m1_rn(a);
+  const uint32_t qb = float_to_e2m1_rn(b);
+  return static_cast<__nv_fp4x2_storage_t>(HiFirst ? ((qa << 4) | qb) : ((qb << 4) | qa));
+#endif
+}
+
 // Identical group ownership and arithmetic on every GPU.
 template <typename Input, int V, bool Masked, bool HiFirst>
 __global__ void
-quantize_nvfp4_kernel(const Input *input, const float *global_scale,
-                      uint8_t *output, __nv_fp8_e4m3 *scales, uint64_t reciprocal,
+quantize_nvfp4_kernel(const Input* __restrict__ input,
+                      const float* __restrict__ global_scale,
+                      uint8_t* __restrict__ output,
+                      __nv_fp8_e4m3* __restrict__ scales,
+                      uint64_t reciprocal,
                       uint64_t runtime_columns, uint64_t original_rows,
                       uint64_t original_columns) {
   constexpr int threads_per_group = 16 / V;
@@ -48,14 +81,19 @@ quantize_nvfp4_kernel(const Input *input, const float *global_scale,
                                                   threads_per_group));
       maximum = __shfl_sync(0xffffffff, maximum, 0, threads_per_group);
     }
-    const float tensor_scale = global_scale[0];
+    const float tensor_scale = __ldg(global_scale);
     const __nv_fp8_e4m3 scale(
         fminf(__fdividef(maximum * (1.0f / 6.0f), tensor_scale), 448.0f));
     const float encode =
         fminf(__fdividef(1.0f, float(scale) * tensor_scale), FLT_MAX);
     if (threadIdx.x % threads_per_group == 0) {
-      const uint64_t row = Masked ? indexed_row : group / (columns / 16);
-      const uint64_t col = Masked ? indexed_col / 16 : group % (columns / 16);
+      uint64_t row, col;
+      if constexpr (Masked) {
+        row = indexed_row;
+        col = indexed_col / 16;
+      } else {
+        row = quantization::row_index(group, columns / 16, reciprocal, &col);
+      }
       scales[scale_factor_swizzled_offset(row, col, columns / 16)] = scale;
     }
     union {
@@ -67,9 +105,7 @@ quantize_nvfp4_kernel(const Input *input, const float *global_scale,
     for (int i = 0; i < V / 2; ++i) {
       const float a = float(values.values[2 * i]) * encode;
       const float b = float(values.values[2 * i + 1]) * encode;
-      packed.pairs[i] = __nv_cvt_float2_to_fp4x2(HiFirst ? make_float2(b, a)
-                                                         : make_float2(a, b),
-                                                 __NV_E2M1, cudaRoundNearest);
+      packed.pairs[i] = float2_to_fp4x2<HiFirst>(a, b);
     }
     if constexpr (V == 16)
       reinterpret_cast<uint64_t *>(output)[chunk] = packed.word;
@@ -78,115 +114,90 @@ quantize_nvfp4_kernel(const Input *input, const float *global_scale,
   }
 }
 
-// Keep the existing four-value decode kernel on every GPU.
-constexpr unsigned int kValsPerThread = 4;
+// One thread decodes one full 16-element NVFP4 block (one scale read, 8-byte load, 16-byte stores).
+constexpr unsigned int kValsPerThread = 16;
 template <
-    typename IType=__nv_fp4x2_e2m1,
+    typename IType = __nv_fp4x2_e2m1,
     typename OType,
-    typename ScaleType=__nv_fp8_e4m3,
+    typename ScaleType = __nv_fp8_e4m3,
     bool HiFirst = true,
-    bool AlignedInput = true>
+    bool AlignedInput = true,
+    bool AlignedOutput = true>
 __global__ void dequantize_nvfp4_kernel(
-    const IType* const input,
-    const float* global_scale,
-    const ScaleType* const block_scales,
-    OType* const output,
+    const IType* __restrict__ const input,
+    const float* __restrict__ global_scale,
+    const ScaleType* __restrict__ const block_scales,
+    OType* __restrict__ const output,
+    const uint64_t reciprocal,
     const size_t num_cols,
     const size_t num_rows) {
 
-    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    
-    // Calculate which block this thread group is processing
-    const size_t global_elem_idx = static_cast<size_t>(idx) * kValsPerThread;
-    const size_t block_linear_idx = global_elem_idx / 16;
-    
-    // Convert linear block index to 2D coordinates
-    const size_t num_blocks_per_row = num_cols / 16;
-    const size_t row_idx = block_linear_idx / num_blocks_per_row;
-    const size_t col_idx = block_linear_idx % num_blocks_per_row;
-    
-    // Read block scale from swizzled layout
-    size_t scale_offset = scale_factor_swizzled_offset(
-        row_idx, col_idx, num_blocks_per_row);
-    ScaleType block_scale_fp8 = block_scales[scale_offset];
-    
-    // Compute decode scale: decode_scale = block_scale_fp8 * global_decode_scale
-    const float global_decode_scale = global_scale[0];
-    float decode_scale = static_cast<float>(block_scale_fp8) * global_decode_scale;
-    
-    // Read packed FP4 values
-    // With kValsPerThread=4, we read 2 packed values (each IType contains 2 FP4 values)
-    const IType* input_ptr = input + idx * (kValsPerThread / 2);
-    
-    // Unpack and dequantize
-    OType vals_output[kValsPerThread];
-    
-    // __nv_cvt_fp4x2_to_halfraw2 returns: .x = low nibble value, .y = high nibble value.
-    // HiFirst=true:  high nibble = even index (val0), low nibble = odd index (val1) → .y=val0, .x=val1
-    // HiFirst=false: high nibble = odd index (val1), low nibble = even index (val0) → .x=val0, .y=val1
-    if (kValsPerThread == 2) {
-        __half2_raw unpacked_raw = __nv_cvt_fp4x2_to_halfraw2(
-            *reinterpret_cast<const __nv_fp4x2_storage_t*>(input_ptr),
-            __NV_E2M1);
-        float2 unpacked_f2 = __half22float2(*reinterpret_cast<__half2*>(&unpacked_raw));
-        if constexpr (HiFirst) {
-            vals_output[0] = static_cast<OType>(unpacked_f2.y * decode_scale);
-            vals_output[1] = static_cast<OType>(unpacked_f2.x * decode_scale);
-        } else {
-            vals_output[0] = static_cast<OType>(unpacked_f2.x * decode_scale);
-            vals_output[1] = static_cast<OType>(unpacked_f2.y * decode_scale);
+    const uint64_t block_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t num_blocks_per_row = num_cols / 16;
+    uint64_t col_idx = 0;
+    const uint64_t row_idx =
+        quantization::row_index(block_idx, num_blocks_per_row, reciprocal, &col_idx);
+
+    const size_t scale_offset = scale_factor_swizzled_offset(
+        row_idx, col_idx, static_cast<uint32_t>(num_blocks_per_row));
+    const float decode_scale = static_cast<float>(block_scales[scale_offset]) * __ldg(global_scale);
+
+    union {
+        uint64_t u64;
+        __nv_fp4x2_storage_t fp4x2[8];
+    } packed;
+    const auto* in_bytes = reinterpret_cast<const __nv_fp4x2_storage_t*>(input) + block_idx * 8;
+    if constexpr (AlignedInput) {
+        packed.u64 = *reinterpret_cast<const uint64_t*>(in_bytes);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            packed.fp4x2[i] = in_bytes[i];
         }
     }
-    else if (kValsPerThread == 4) {
-        union {
-            uint16_t u16;
-            __nv_fp4x2_storage_t fp4x2[2];
-        } packed;
-        // Public contiguous views may begin at an odd byte offset.
-        if constexpr (AlignedInput) {
-            packed.u16 = *reinterpret_cast<const uint16_t*>(input_ptr);
-        } else {
-            packed.fp4x2[0] = reinterpret_cast<const __nv_fp4x2_storage_t*>(input_ptr)[0];
-            packed.fp4x2[1] = reinterpret_cast<const __nv_fp4x2_storage_t*>(input_ptr)[1];
-        }
-        
-        __half2_raw unpacked_raw0 = __nv_cvt_fp4x2_to_halfraw2(packed.fp4x2[0], __NV_E2M1);
-        __half2_raw unpacked_raw1 = __nv_cvt_fp4x2_to_halfraw2(packed.fp4x2[1], __NV_E2M1);
-        float2 unpacked_f2_0 = __half22float2(*reinterpret_cast<__half2*>(&unpacked_raw0));
-        float2 unpacked_f2_1 = __half22float2(*reinterpret_cast<__half2*>(&unpacked_raw1));
-        
+
+    union {
+        float4 vec[sizeof(OType) == 2 ? 2 : 4];
+        OType vals[16];
+    } out_buf;
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+        __half2_raw raw = __nv_cvt_fp4x2_to_halfraw2(packed.fp4x2[i], __NV_E2M1);
+        float2 f2 = __half22float2(*reinterpret_cast<__half2*>(&raw));
         if constexpr (HiFirst) {
-            vals_output[0] = static_cast<OType>(unpacked_f2_0.y * decode_scale);
-            vals_output[1] = static_cast<OType>(unpacked_f2_0.x * decode_scale);
-            vals_output[2] = static_cast<OType>(unpacked_f2_1.y * decode_scale);
-            vals_output[3] = static_cast<OType>(unpacked_f2_1.x * decode_scale);
+            out_buf.vals[2 * i] = static_cast<OType>(f2.y * decode_scale);
+            out_buf.vals[2 * i + 1] = static_cast<OType>(f2.x * decode_scale);
         } else {
-            vals_output[0] = static_cast<OType>(unpacked_f2_0.x * decode_scale);
-            vals_output[1] = static_cast<OType>(unpacked_f2_0.y * decode_scale);
-            vals_output[2] = static_cast<OType>(unpacked_f2_1.x * decode_scale);
-            vals_output[3] = static_cast<OType>(unpacked_f2_1.y * decode_scale);
+            out_buf.vals[2 * i] = static_cast<OType>(f2.x * decode_scale);
+            out_buf.vals[2 * i + 1] = static_cast<OType>(f2.y * decode_scale);
         }
+#else
+        const uint32_t byte = static_cast<uint8_t>(packed.fp4x2[i]);
+        const float lo = e2m1_to_float_fast(byte & 0x0Fu);
+        const float hi = e2m1_to_float_fast(byte >> 4);
+        if constexpr (HiFirst) {
+            out_buf.vals[2 * i] = static_cast<OType>(hi * decode_scale);
+            out_buf.vals[2 * i + 1] = static_cast<OType>(lo * decode_scale);
+        } else {
+            out_buf.vals[2 * i] = static_cast<OType>(lo * decode_scale);
+            out_buf.vals[2 * i + 1] = static_cast<OType>(hi * decode_scale);
+        }
+#endif
     }
-    
-    // Store output using vectorized writes
-    // For 16-bit types: kValsPerThread=4 uses float2 (8 bytes), kValsPerThread=2 uses float (4 bytes)
-    // For 32-bit types: kValsPerThread=4 uses float4 (16 bytes), kValsPerThread=2 uses float2 (8 bytes)
-    OType* output_ptr = output + kValsPerThread * idx;
-    if constexpr (sizeof(OType) == 2) {
-        // FP16/BF16 output
-        if (kValsPerThread == 2) {
-            *reinterpret_cast<float*>(output_ptr) = *reinterpret_cast<float*>(vals_output);
-        }
-        else if (kValsPerThread == 4) {
-            *reinterpret_cast<float2*>(output_ptr) = *reinterpret_cast<float2*>(vals_output);
+
+    OType* out_ptr = output + block_idx * 16;
+    if constexpr (AlignedOutput) {
+        constexpr int n_vec = sizeof(OType) == 2 ? 2 : 4;
+#pragma unroll
+        for (int i = 0; i < n_vec; ++i) {
+            reinterpret_cast<float4*>(out_ptr)[i] = out_buf.vec[i];
         }
     } else {
-        // FP32 output
-        if (kValsPerThread == 2) {
-            *reinterpret_cast<float2*>(output_ptr) = *reinterpret_cast<float2*>(vals_output);
-        }
-        else if (kValsPerThread == 4) {
-            *reinterpret_cast<float4*>(output_ptr) = *reinterpret_cast<float4*>(vals_output);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            out_ptr[i] = out_buf.vals[i];
         }
     }
 }
@@ -203,7 +214,8 @@ void launch_nvfp4_quantization(const void *input, const void *global_scale,
   const int blocks = static_cast<int>(chunks / threads);
   const bool masked = rows != original_rows || columns != original_columns ||
                       !optimized::aligned_to(input, 16);
-  const uint64_t reciprocal = masked ? ~uint64_t(0) / columns : 0;
+  const uint64_t reciprocal =
+      masked ? (~uint64_t(0) / columns) : (~uint64_t(0) / (columns / 16));
 #define LAUNCH(MASKED, HI_FIRST)                                               \
   quantize_nvfp4_kernel<Input, V, MASKED, HI_FIRST>                         \
       <<<blocks, threads, 0, stream>>>(                                        \
@@ -254,25 +266,39 @@ void dispatch_nvfp4_dequantization(const void *input, const void *global_scale,
   const int64_t chunks = rows * columns / kValsPerThread;
   threads = quantization::block_size(chunks, threads);
   const int blocks = static_cast<int>(chunks / threads);
-  const bool aligned = optimized::aligned_to(input, alignof(uint16_t));
-#define LAUNCH(HI_FIRST, ALIGNED)                                              \
+  const uint64_t reciprocal = ~uint64_t(0) / (columns / 16);
+  const bool aligned_in = optimized::aligned_to(input, alignof(uint64_t));
+  const bool aligned_out = optimized::aligned_to(output, alignof(float4));
+#define LAUNCH(HI_FIRST, ALIGNED_IN, ALIGNED_OUT)                              \
   dequantize_nvfp4_kernel<__nv_fp4x2_e2m1, Output, __nv_fp8_e4m3, HI_FIRST,    \
-                          ALIGNED><<<blocks, threads, 0, stream>>>(            \
+                          ALIGNED_IN, ALIGNED_OUT><<<blocks, threads, 0, stream>>>( \
       static_cast<const __nv_fp4x2_e2m1 *>(input),                             \
       static_cast<const float *>(global_scale),                                \
       static_cast<const __nv_fp8_e4m3 *>(scales),                              \
-      static_cast<Output *>(output), columns, rows)
-  if (aligned) {
+      static_cast<Output *>(output), reciprocal, columns, rows)
+  if (aligned_in && aligned_out) {
     if (hi_first) {
-      LAUNCH(true, true);
+      LAUNCH(true, true, true);
     } else {
-      LAUNCH(false, true);
+      LAUNCH(false, true, true);
+    }
+  } else if (aligned_in) {
+    if (hi_first) {
+      LAUNCH(true, true, false);
+    } else {
+      LAUNCH(false, true, false);
+    }
+  } else if (aligned_out) {
+    if (hi_first) {
+      LAUNCH(true, false, true);
+    } else {
+      LAUNCH(false, false, true);
     }
   } else {
     if (hi_first) {
-      LAUNCH(true, false);
+      LAUNCH(true, false, false);
     } else {
-      LAUNCH(false, false);
+      LAUNCH(false, false, false);
     }
   }
 #undef LAUNCH

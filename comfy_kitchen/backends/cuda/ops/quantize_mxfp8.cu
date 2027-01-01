@@ -21,18 +21,44 @@
 
 namespace comfy {
 namespace {
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890)
+__device__ __forceinline__ uint8_t float_to_e4m3_mxfp8(float x) {
+  const uint32_t bits = __float_as_uint(x);
+  const uint32_t abs_bits = bits & 0x7fffffffu;
+  if (abs_bits > 0x7f800000u) {
+    return 0xfeu;  // NaN -> -448.0f (matches SATFINITE + NaN repair)
+  }
+  const uint32_t sign = (bits >> 24) & 0x80u;
+  uint32_t mag;
+  if (abs_bits >= 0x43e00000u) {
+    mag = 0x7eu;  // >= 448.0f or Inf -> +/-448.0f
+  } else if (abs_bits < 0x3c800000u) {
+    mag = __float2uint_rn(fabsf(x) * 512.0f);
+  } else {
+    const uint32_t r = abs_bits - 0x3c000000u;
+    mag = (r + 0x7ffffu + ((r >> 20) & 1u)) >> 20;
+  }
+  return static_cast<uint8_t>(sign | mag);
+}
+#endif
+
 template <typename Input, int V, bool Masked>
 __global__ void
-quantize_mxfp8_kernel(const Input *input, uint8_t *output, uint8_t *scales,
+quantize_mxfp8_kernel(const Input *__restrict__ input,
+                      uint8_t *__restrict__ output,
+                      uint8_t *__restrict__ scales,
                       uint64_t reciprocal, uint64_t runtime_columns,
                       uint64_t original_rows, uint64_t original_columns) {
   constexpr int threads_per_group = 32 / V;
   const uint64_t columns = runtime_columns;
   const uint64_t chunk = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   {
+    uint64_t indexed_row = 0;
     uint64_t indexed_col = 0;
-    const uint64_t indexed_row =
-        quantization::row_index(chunk * V, columns, reciprocal, &indexed_col);
+    if constexpr (Masked) {
+      indexed_row =
+          quantization::row_index(chunk * V, columns, reciprocal, &indexed_col);
+    }
     const auto values = quantization::load_group<Input, V, Masked>(
         input, chunk, columns, original_rows, original_columns, indexed_row,
         indexed_col);
@@ -46,10 +72,17 @@ quantize_mxfp8_kernel(const Input *input, uint8_t *output, uint8_t *scales,
     }
     const uint8_t scale = __nv_cvt_float_to_e8m0(
         __fdividef(maximum, 448.0f), __NV_SATFINITE, cudaRoundPosInf);
-    const uint64_t row = indexed_row;
-    const uint64_t col = indexed_col / 32;
-    if (threadIdx.x % threads_per_group == 0)
+    if (threadIdx.x % threads_per_group == 0) {
+      uint64_t row, col;
+      if constexpr (Masked) {
+        row = indexed_row;
+        col = indexed_col / 32;
+      } else {
+        const uint64_t group = chunk / threads_per_group;
+        row = quantization::row_index(group, columns / 32, reciprocal, &col);
+      }
       scales[scale_factor_swizzled_offset(row, col, columns / 32)] = scale;
+    }
     const float encode = __uint_as_float(uint32_t(254 - scale) << 23);
     union {
       uint4 vectors[(V + 15) / 16];
@@ -57,6 +90,7 @@ quantize_mxfp8_kernel(const Input *input, uint8_t *output, uint8_t *scales,
       uint16_t pairs[V / 2];
       uint32_t words[V / 4];
     } packed;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 #pragma unroll
     for (int i = 0; i < V / 2; ++i) {
       const float a = float(values.values[2 * i]) * encode;
@@ -73,6 +107,16 @@ quantize_mxfp8_kernel(const Input *input, uint8_t *output, uint8_t *scales,
       asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(mask) : "r"(high));
       packed.words[i] = (word & ~mask) | (0xfefefefeu & mask);
     }
+#else
+#pragma unroll
+    for (int i = 0; i < V / 2; ++i) {
+      const float a = float(values.values[2 * i]) * encode;
+      const float b = float(values.values[2 * i + 1]) * encode;
+      packed.pairs[i] =
+          static_cast<uint16_t>(float_to_e4m3_mxfp8(a)) |
+          (static_cast<uint16_t>(float_to_e4m3_mxfp8(b)) << 8);
+    }
+#endif
     if constexpr (V == 8)
       reinterpret_cast<uint64_t *>(output)[chunk] = packed.word;
     else {
@@ -95,7 +139,8 @@ void launch_mxfp8_quantization(const void *input, void *output, void *scales,
   const int blocks = static_cast<int>(chunks / threads);
   const bool masked = rows != original_rows || columns != original_columns ||
                       !optimized::aligned_to(input, 16);
-  const uint64_t reciprocal = ~uint64_t(0) / columns;
+  const uint64_t reciprocal =
+      masked ? (~uint64_t(0) / columns) : (~uint64_t(0) / (columns / 32));
 #define LAUNCH(MASKED)                                                         \
   quantize_mxfp8_kernel<Input, V, MASKED><<<blocks, threads, 0, stream>>>(  \
       static_cast<const Input *>(input), static_cast<uint8_t *>(output),       \

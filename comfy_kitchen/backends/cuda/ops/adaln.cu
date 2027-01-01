@@ -83,6 +83,44 @@ __device__ __forceinline__ float2 warp_reduce_sum2(float2 v) {
     return v;
 }
 
+__device__ __forceinline__ float warp_reduce_sum1(float v) {
+    for (int offset = kThreadsPerWarp / 2; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffff, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float block_reduce_sum1(float v, float* warp_smem) {
+    const int lane = threadIdx.x & (kThreadsPerWarp - 1);
+    const int wid  = threadIdx.x >> 5;
+
+    v = warp_reduce_sum1(v);
+    if (lane == 0) warp_smem[wid] = v;
+    __syncthreads();
+
+    float total = 0.0f;
+    for (int w = 0; w < kAdaLNWarps; ++w) { total += warp_smem[w]; }
+    return total;
+}
+
+template<int kRowWarps>
+__device__ __forceinline__ float row_reduce_sum1(float v, float* warp_smem) {
+    const int lane = threadIdx.x & (kThreadsPerWarp - 1);
+    const int wid = threadIdx.x >> 5;
+    v = warp_reduce_sum1(v);
+    if constexpr (kRowWarps == 1) {
+        return __shfl_sync(0xffffffff, v, 0);
+    }
+    if (lane == 0) warp_smem[wid] = v;
+    __syncthreads();
+    float total = 0.0f;
+    float* row_smem = warp_smem + (wid / kRowWarps) * kRowWarps;
+    for (int w = 0; w < kRowWarps; ++w) {
+        total += row_smem[w];
+    }
+    return total;
+}
+
 // Block-wide reduction of a (sum, sum-of-squares) pair. Returns the total to
 // every thread. `warp_smem` holds one float2 per warp.
 __device__ __forceinline__ float2 block_reduce_sum2(float2 v, float2* warp_smem) {
@@ -146,7 +184,10 @@ __device__ __forceinline__ void adaln_row(
     int shift_group,
     float eps)
 {
-    __shared__ float2 warp_smem[kAdaLNWarps];
+    __shared__ union {
+        float2 pair[kAdaLNWarps];
+        float  single[kAdaLNWarps];
+    } warp_smem;
     constexpr int VEC = VecWidth<T>::value;
     const int tid = threadIdx.x;
     const int nthreads = blockDim.x;
@@ -168,6 +209,71 @@ __device__ __forceinline__ void adaln_row(
     const int vec_end = n_vec * VEC;
 
     const Vec<T>* x_vec = reinterpret_cast<const Vec<T>*>(x_row);
+    const Vec<T>* s_vec  = reinterpret_cast<const Vec<T>*>(s_row);
+    const Vec<T>* sh_vec = reinterpret_cast<const Vec<T>*>(sh_row);
+    Vec<T>*       o_vec  = reinterpret_cast<Vec<T>*>(o_row);
+
+    const float inv_d = 1.0f / static_cast<float>(D);
+
+    // Single-pass register-cached path for common hidden dims (e.g. D <= 4096 for fp16/bf16).
+    if (n_vec > 0 && n_vec <= 2 * kAdaLNThreads) {
+        Vec<T> x_reg[2];
+        float2 acc = make_float2(0.0f, 0.0f);
+        const bool has0 = tid < n_vec;
+        const bool has1 = (tid + kAdaLNThreads) < n_vec;
+        if (has0) {
+            x_reg[0] = x_vec[tid];
+            #pragma unroll
+            for (int j = 0; j < VEC; ++j) {
+                float f = to_float(x_reg[0].elts[j]);
+                if constexpr (kSubtractMean) acc.x += f;
+                acc.y += f * f;
+            }
+        }
+        if (has1) {
+            x_reg[1] = x_vec[tid + kAdaLNThreads];
+            #pragma unroll
+            for (int j = 0; j < VEC; ++j) {
+                float f = to_float(x_reg[1].elts[j]);
+                if constexpr (kSubtractMean) acc.x += f;
+                acc.y += f * f;
+            }
+        }
+        if constexpr (kSubtractMean) {
+            acc = block_reduce_sum2(acc, warp_smem.pair);
+        } else {
+            acc.y = block_reduce_sum1(acc.y, warp_smem.single);
+        }
+        float mean, rstd;
+        norm_stats<kSubtractMean>(acc, inv_d, eps, mean, rstd);
+
+        if (has0) {
+            Vec<T> sv  = s_vec[tid];
+            Vec<T> shv = sh_vec[tid];
+            Vec<T> ov;
+            #pragma unroll
+            for (int j = 0; j < VEC; ++j) {
+                float result = (to_float(x_reg[0].elts[j]) - mean) * rstd
+                               * (1.0f + to_float(sv.elts[j])) + to_float(shv.elts[j]);
+                ov.elts[j] = from_float<T>(result);
+            }
+            o_vec[tid] = ov;
+        }
+        if (has1) {
+            const int v1 = tid + kAdaLNThreads;
+            Vec<T> sv  = s_vec[v1];
+            Vec<T> shv = sh_vec[v1];
+            Vec<T> ov;
+            #pragma unroll
+            for (int j = 0; j < VEC; ++j) {
+                float result = (to_float(x_reg[1].elts[j]) - mean) * rstd
+                               * (1.0f + to_float(sv.elts[j])) + to_float(shv.elts[j]);
+                ov.elts[j] = from_float<T>(result);
+            }
+            o_vec[v1] = ov;
+        }
+        return;
+    }
 
     // ---- Pass 1: mean + variance in one shot (accumulate sum and sum-of-squares) ----
     float2 acc = make_float2(0.0f, 0.0f);  // (sum, sum of squares)
@@ -186,15 +292,15 @@ __device__ __forceinline__ void adaln_row(
         acc.y += f * f;
     }
 
-    acc = block_reduce_sum2(acc, warp_smem);
-    const float inv_d = 1.0f / static_cast<float>(D);
+    if constexpr (kSubtractMean) {
+        acc = block_reduce_sum2(acc, warp_smem.pair);
+    } else {
+        acc.y = block_reduce_sum1(acc.y, warp_smem.single);
+    }
     float mean, rstd;
     norm_stats<kSubtractMean>(acc, inv_d, eps, mean, rstd);
 
     // ---- Pass 3: normalize + modulate ----
-    const Vec<T>* s_vec  = reinterpret_cast<const Vec<T>*>(s_row);
-    const Vec<T>* sh_vec = reinterpret_cast<const Vec<T>*>(sh_row);
-    Vec<T>*       o_vec  = reinterpret_cast<Vec<T>*>(o_row);
     for (int v = tid; v < n_vec; v += nthreads) {
         Vec<T> xv  = x_vec[v];
         Vec<T> sv  = s_vec[v];
@@ -263,7 +369,10 @@ __global__ void adaln_multirow_kernel(
     float eps)
 {
     constexpr int VEC = VecWidth<T>::value;
-    __shared__ float2 warp_smem[kAdaLNWarps];
+    __shared__ union {
+        float2 pair[kAdaLNWarps];
+        float  single[kAdaLNWarps];
+    } warp_smem;
     constexpr int nthreads = kThreadsPerWarp * kRowWarps;
     const int row = blockIdx.x * (kAdaLNWarps / kRowWarps) + threadIdx.x / nthreads;
     const int tid = threadIdx.x % nthreads;
@@ -301,7 +410,11 @@ __global__ void adaln_multirow_kernel(
         acc.y += f * f;
     }
 
-    acc = row_reduce_sum2<kRowWarps>(acc, warp_smem);
+    if constexpr (kSubtractMean) {
+        acc = row_reduce_sum2<kRowWarps>(acc, warp_smem.pair);
+    } else {
+        acc.y = row_reduce_sum1<kRowWarps>(acc.y, warp_smem.single);
+    }
     if (row >= N) return;
     const float inv_d = 1.0f / static_cast<float>(D);
     float mean, rstd;
@@ -364,19 +477,28 @@ void launch_adaln_kernel(
     bool persistent = false;
     int row_warps = D < 512 && N <= 1024 ? 1 : comfy::kAdaLNWarps;
     if (N >= 8192 && D <= 6144) {
-        int device = 0, major = 0;
-        if (cudaGetDevice(&device) != cudaSuccess ||
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+        static thread_local int cached_device = -1;
+        static thread_local int cached_major = 0;
+        static thread_local int cached_sm_count = 0;
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) {
             throw std::runtime_error("adaln: device capability query failed");
         }
-        if (major >= 10 && major < 12) row_warps = D <= 3072 ? 1 : 2;
-        else if (major == 9) {
+        if (device != cached_device) {
+            int major = 0, sm_count = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+                cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+                throw std::runtime_error("adaln: device capability query failed");
+            }
+            cached_device = device;
+            cached_major = major;
+            cached_sm_count = sm_count;
+        }
+        if (cached_major >= 10 && cached_major < 12) row_warps = D <= 3072 ? 1 : 2;
+        else if (cached_major == 9) {
             if (D <= 1024) row_warps = 1;
             else if (dtype_code == 2 && D >= 2048 && D <= 4096 && D % 8 == 0) {
-                int sm_count = 0;
-                if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess)
-                    throw std::runtime_error("adaln: device SM count query failed");
-                persistent = sm_count >= 120;
+                persistent = cached_sm_count >= 120;
             }
         }
     }

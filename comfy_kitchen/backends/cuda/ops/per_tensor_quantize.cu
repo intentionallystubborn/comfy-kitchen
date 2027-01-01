@@ -37,21 +37,51 @@ __forceinline__ __device__ float clamp(float val, float min, float max) {
     return fminf(max, fmaxf(min, val));
 }
 
+template<typename OutputType>
+__device__ __forceinline__ OutputType float_to_fp8_clamped(float scaled_val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    return static_cast<OutputType>(scaled_val);
+#else
+    const uint32_t bits = __float_as_uint(scaled_val);
+    const uint32_t sign = (bits >> 24) & 0x80u;
+    const uint32_t abs_bits = bits & 0x7fffffffu;
+    uint32_t mag;
+    if constexpr (std::is_same_v<OutputType, __nv_fp8_e4m3>) {
+        if (abs_bits < 0x3c800000u) {
+            mag = __float2uint_rn(fabsf(scaled_val) * 512.0f);
+        } else {
+            const uint32_t r = abs_bits - 0x3c000000u;
+            mag = (r + 0x7ffffu + ((r >> 20) & 1u)) >> 20;
+        }
+    } else {
+        if (abs_bits < 0x38800000u) {
+            mag = __float2uint_rn(fabsf(scaled_val) * 65536.0f);
+        } else {
+            const uint32_t r = abs_bits - 0x38000000u;
+            mag = (r + 0xfffffu + ((r >> 21) & 1u)) >> 21;
+        }
+    }
+    OutputType out;
+    out.__x = static_cast<__nv_fp8_storage_t>(sign | mag);
+    return out;
+#endif
+}
+
 template<typename InputType, typename OutputType>
 __global__ void quantize_fp8_tensor_kernel(
-    const InputType *src, 
-    OutputType *dst, 
-    const float *scale_f, 
-    const uint32_t size) {
-    
+    const InputType* __restrict__ src,
+    OutputType* __restrict__ dst,
+    const float* __restrict__ scale_f,
+    const int64_t size) {
+
     constexpr float kFP8Max = FP8LimitsTrait<OutputType>::max;
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    idx *= kE4M3Alignment;
+    const int64_t idx = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * kE4M3Alignment;
     if (idx >= size) {
         return;
     }
-    constexpr int n_src_load = sizeof(float4) / sizeof(InputType); // 8
-    constexpr int n_loads = kE4M3Alignment / n_src_load; // 2
+    const float inv_scale = 1.0f / __ldg(scale_f);
+    constexpr int n_src_load = sizeof(float4) / sizeof(InputType);
+    constexpr int n_loads = kE4M3Alignment / n_src_load;
 
     union {
         float4 f4;
@@ -59,64 +89,101 @@ __global__ void quantize_fp8_tensor_kernel(
     } f4_e4m3;
 
 #pragma unroll
-    for(int i = 0; i < n_loads; i++) {
+    for (int i = 0; i < n_loads; i++) {
         float4 _src_f4 = *reinterpret_cast<const float4*>(src + idx + i * n_src_load);
-        InputType *_src_ptr = reinterpret_cast<InputType*>(&_src_f4);
+        InputType* _src_ptr = reinterpret_cast<InputType*>(&_src_f4);
 #pragma unroll
-        for(int j = 0; j < n_src_load; j++) {
-            float scaled_val = static_cast<float>(_src_ptr[j]) / *scale_f;
+        for (int j = 0; j < n_src_load; j++) {
+            float scaled_val = static_cast<float>(_src_ptr[j]) * inv_scale;
             scaled_val = clamp(scaled_val, -kFP8Max, kFP8Max);
-            f4_e4m3.f8[i*n_src_load + j] = static_cast<OutputType>(scaled_val);
+            f4_e4m3.f8[i * n_src_load + j] = float_to_fp8_clamped<OutputType>(scaled_val);
         }
     }
     *reinterpret_cast<float4*>(dst + idx) = f4_e4m3.f4;
 }
 
 template<typename InputType, typename OutputType>
+__global__ void quantize_fp8_scalar_kernel(
+    const InputType* __restrict__ src,
+    OutputType* __restrict__ dst,
+    const float* __restrict__ scale_f,
+    const int64_t size) {
+
+    constexpr float kFP8Max = FP8LimitsTrait<OutputType>::max;
+    const float inv_scale = 1.0f / __ldg(scale_f);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < size; idx += stride) {
+        float scaled_val = static_cast<float>(src[idx]) * inv_scale;
+        scaled_val = clamp(scaled_val, -kFP8Max, kFP8Max);
+        dst[idx] = float_to_fp8_clamped<OutputType>(scaled_val);
+    }
+}
+
+template<typename InputType, typename OutputType>
 __global__ void dequantize_fp8_tensor_kernel(
-    const InputType *src,
-    OutputType *dst,
-    const float *scale_f,
-    const uint32_t size) {
+    const InputType* __restrict__ src,
+    OutputType* __restrict__ dst,
+    const float* __restrict__ scale_f,
+    const int64_t size) {
 
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    constexpr uint32_t n_src_load = sizeof(float2) / sizeof(InputType); // 8
-
-    idx *= n_src_load;
+    const int64_t idx = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * kE4M3Alignment;
     if (idx >= size) {
         return;
     }
 
-    const InputType *vals = load_f8x8(src + idx);
+    const float scale = __ldg(scale_f);
+    union {
+        float4 f4;
+        InputType f8[kE4M3Alignment];
+    } src_vec;
+    src_vec.f4 = *reinterpret_cast<const float4*>(src + idx);
 
-    // For 16-bit output types (FP16/BF16), use vectorized float4 store (8 values = 16 bytes)
-    // For 32-bit output types (FP32), use two float4 stores (8 values = 32 bytes)
     if constexpr (sizeof(OutputType) == 2) {
-        union {
-            float4 f4;
-            OutputType f16[n_src_load];
-        } f4_f16;
-
+        constexpr int n_out = sizeof(float4) / sizeof(OutputType); // 8
+        constexpr int n_stores = kE4M3Alignment / n_out;           // 2
 #pragma unroll
-        for (int i = 0; i < n_src_load; i++) {
-            f4_f16.f16[i] = static_cast<OutputType>(static_cast<float>(vals[i]) * *scale_f);
+        for (int s = 0; s < n_stores; s++) {
+            union {
+                float4 f4;
+                OutputType vals[n_out];
+            } out_vec;
+#pragma unroll
+            for (int j = 0; j < n_out; j++) {
+                out_vec.vals[j] = static_cast<OutputType>(static_cast<float>(src_vec.f8[s * n_out + j]) * scale);
+            }
+            *reinterpret_cast<float4*>(dst + idx + s * n_out) = out_vec.f4;
         }
-
-        *reinterpret_cast<float4*>(dst + idx) = f4_f16.f4;
     } else {
-        // FP32 output: store 8 float values as 2 float4
-        union {
-            float4 f4[2];
-            float f32[n_src_load];
-        } f4_f32;
-
+        constexpr int n_out = sizeof(float4) / sizeof(OutputType); // 4
+        constexpr int n_stores = kE4M3Alignment / n_out;           // 4
 #pragma unroll
-        for (int i = 0; i < n_src_load; i++) {
-            f4_f32.f32[i] = static_cast<float>(vals[i]) * *scale_f;
+        for (int s = 0; s < n_stores; s++) {
+            union {
+                float4 f4;
+                OutputType vals[n_out];
+            } out_vec;
+#pragma unroll
+            for (int j = 0; j < n_out; j++) {
+                out_vec.vals[j] = static_cast<OutputType>(static_cast<float>(src_vec.f8[s * n_out + j]) * scale);
+            }
+            *reinterpret_cast<float4*>(dst + idx + s * n_out) = out_vec.f4;
         }
+    }
+}
 
-        reinterpret_cast<float4*>(dst + idx)[0] = f4_f32.f4[0];
-        reinterpret_cast<float4*>(dst + idx)[1] = f4_f32.f4[1];
+template<typename InputType, typename OutputType>
+__global__ void dequantize_fp8_scalar_kernel(
+    const InputType* __restrict__ src,
+    OutputType* __restrict__ dst,
+    const float* __restrict__ scale_f,
+    const int64_t size) {
+
+    const float scale = __ldg(scale_f);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < size; idx += stride) {
+        dst[idx] = static_cast<OutputType>(static_cast<float>(src[idx]) * scale);
     }
 }
 
@@ -222,25 +289,39 @@ void launch_quantize_fp8_kernel(
     }
 
     const float* scale_f = static_cast<const float*>(scale);
-    
-    constexpr int vals_per_thread = comfy::kE4M3Alignment;
-    constexpr int vals_per_block = vals_per_thread * comfy::kQMaxKernelThreads;
-    const int blocks = static_cast<int>((numel + vals_per_block - 1) / vals_per_block);
+    const bool aligned = (numel % comfy::kE4M3Alignment == 0) &&
+        ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(output)) & 15) == 0;
 
     // Dispatch based on input and output dtypes
     // Input dtype codes: 0=float32, 1=float16, 2=bfloat16
     // Output dtype codes: 5=float8_e4m3fn, 6=float8_e5m2
-    
-    DISPATCH_INPUT_FP8_OUTPUT_DTYPES(
-        input_dtype_code, output_dtype_code, 
-        InputType, OutputType, [&] {
-            comfy::quantize_fp8_tensor_kernel<InputType, OutputType>
-                <<<blocks, comfy::kQMaxKernelThreads, 0, stream>>>(
-                    static_cast<const InputType*>(input),
-                    static_cast<OutputType*>(output),
-                    scale_f,
-                    numel);
-        });
+    if (aligned) {
+        constexpr int vals_per_block = comfy::kE4M3Alignment * comfy::kQMaxKernelThreads;
+        const int blocks = static_cast<int>((numel + vals_per_block - 1) / vals_per_block);
+        DISPATCH_INPUT_FP8_OUTPUT_DTYPES(
+            input_dtype_code, output_dtype_code,
+            InputType, OutputType, [&] {
+                comfy::quantize_fp8_tensor_kernel<InputType, OutputType>
+                    <<<blocks, comfy::kQMaxKernelThreads, 0, stream>>>(
+                        static_cast<const InputType*>(input),
+                        static_cast<OutputType*>(output),
+                        scale_f,
+                        numel);
+            });
+    } else {
+        const int blocks = static_cast<int>(std::min<int64_t>(
+            (numel + comfy::kQMaxKernelThreads - 1) / comfy::kQMaxKernelThreads, 65535));
+        DISPATCH_INPUT_FP8_OUTPUT_DTYPES(
+            input_dtype_code, output_dtype_code,
+            InputType, OutputType, [&] {
+                comfy::quantize_fp8_scalar_kernel<InputType, OutputType>
+                    <<<blocks, comfy::kQMaxKernelThreads, 0, stream>>>(
+                        static_cast<const InputType*>(input),
+                        static_cast<OutputType*>(output),
+                        scale_f,
+                        numel);
+            });
+    }
     
     // Check for kernel launch errors
     cudaError_t err = cudaGetLastError();
@@ -263,24 +344,39 @@ void launch_dequantize_fp8_kernel(
     }
 
     const float* scale_f = static_cast<const float*>(scale);
-
-    constexpr int vals_per_thread = 8;
-    constexpr int vals_per_block = vals_per_thread * comfy::kQMaxKernelThreads;
-    const int blocks = static_cast<int>((numel + vals_per_block - 1) / vals_per_block);
+    const bool aligned = (numel % comfy::kE4M3Alignment == 0) &&
+        ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(output)) & 15) == 0;
 
     // Dispatch based on input and output dtypes
     // Input dtype codes: 5=float8_e4m3fn, 6=float8_e5m2
     // Output dtype codes: 0=float32, 1=float16, 2=bfloat16
-    DISPATCH_FP8_INPUT_FP_OUTPUT_DTYPES(
-        input_dtype_code, output_dtype_code,
-        InputType, OutputType, [&] {
-            comfy::dequantize_fp8_tensor_kernel<InputType, OutputType>
-                <<<blocks, comfy::kQMaxKernelThreads, 0, stream>>>(
-                    static_cast<const InputType*>(input),
-                    static_cast<OutputType*>(output),
-                    scale_f,
-                    numel);
-        });
+    if (aligned) {
+        constexpr int vals_per_block = comfy::kE4M3Alignment * comfy::kQMaxKernelThreads;
+        const int blocks = static_cast<int>((numel + vals_per_block - 1) / vals_per_block);
+        DISPATCH_FP8_INPUT_FP_OUTPUT_DTYPES(
+            input_dtype_code, output_dtype_code,
+            InputType, OutputType, [&] {
+                comfy::dequantize_fp8_tensor_kernel<InputType, OutputType>
+                    <<<blocks, comfy::kQMaxKernelThreads, 0, stream>>>(
+                        static_cast<const InputType*>(input),
+                        static_cast<OutputType*>(output),
+                        scale_f,
+                        numel);
+            });
+    } else {
+        const int blocks = static_cast<int>(std::min<int64_t>(
+            (numel + comfy::kQMaxKernelThreads - 1) / comfy::kQMaxKernelThreads, 65535));
+        DISPATCH_FP8_INPUT_FP_OUTPUT_DTYPES(
+            input_dtype_code, output_dtype_code,
+            InputType, OutputType, [&] {
+                comfy::dequantize_fp8_scalar_kernel<InputType, OutputType>
+                    <<<blocks, comfy::kQMaxKernelThreads, 0, stream>>>(
+                        static_cast<const InputType*>(input),
+                        static_cast<OutputType*>(output),
+                        scale_f,
+                        numel);
+            });
+    }
 
     // Check for kernel launch errors
     cudaError_t err = cudaGetLastError();
