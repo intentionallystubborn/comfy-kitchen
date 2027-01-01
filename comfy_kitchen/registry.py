@@ -18,23 +18,34 @@ logger = logging.getLogger("comfy_kitchen.dispatch")
 
 _DISPATCH_CACHE_MAX = 4096
 _PRIMITIVE_CACHE_TYPES = (int, bool, float, str, torch.dtype)
+_Tensor = torch.Tensor
 
 
 def _kwargs_cache_key(kwargs: Mapping[str, Any]) -> tuple | None:
     """Build a hashable dispatch-cache key for kwargs, or None if uncacheable."""
     items = []
+    tensor_t = _Tensor
+    prims = _PRIMITIVE_CACHE_TYPES
     for k, v in kwargs.items():
         if v is None:
             items.append((k, None))
-        elif type(v) is torch.Tensor:
-            last_contig = (v.stride(-1) == 1) if v.ndim else True
-            items.append((k, v.device, v.dtype, v.shape, last_contig))
         else:
             tv = type(v)
-            if tv in _PRIMITIVE_CACHE_TYPES:
+            if tv is tensor_t:
+                last_contig = (v.stride(-1) == 1) if v.ndim else True
+                items.append((k, v.device, v.dtype, v.shape, last_contig))
+            elif tv in prims:
                 if tv is float and v != v:  # NaN
                     return None
                 items.append((k, tv, v))
+            elif tv is list or tv is tuple:
+                seq = []
+                for el in v:
+                    te = type(el)
+                    if te not in prims or (te is float and el != el):
+                        return None
+                    seq.append((te, el))
+                items.append((k, tv, tuple(seq)))
             else:
                 return None
     return tuple(items)
@@ -217,42 +228,24 @@ class BackendRegistry:
             compute_capability=self._compute_capability,
         )
 
-    def get_capable_backend(
+    def _select_capable_backend(
         self,
         func_name: str,
-        kwargs: Mapping[str, Any] | None = None,
-    ) -> str:
-        """Find the best backend that can handle a function call.
-
-        Args:
-            func_name: Function name
-            kwargs: Keyword arguments for constraint validation (empty/None skips validation)
-
-        Returns:
-            Backend name that will handle the function
-
-        Raises:
-            NoCapableBackendError: If no backend can handle the call
-        """
+        kwargs: Mapping[str, Any] | None,
+        override: str | None,
+        cache_key: tuple | None,
+    ) -> tuple[str, Callable]:
         failures: dict[str, str] = {}
-        validate = bool(kwargs)  # Skip validation if kwargs is empty/None
-        override = getattr(self._thread_local, "backend_override", None)
-        cache_key = None
-        if validate:
-            sig = _kwargs_cache_key(kwargs)
-            if sig is not None:
-                cache_key = (func_name, None, override, sig)
-                cached = self._dispatch_cache.get(cache_key)
-                if cached is not None:
-                    return cached[0]
+        validate = bool(kwargs)
 
-        def _remember(selected: str) -> str:
+        def _remember(selected: str) -> tuple[str, Callable]:
+            impl = getattr(self._backends[selected], func_name)
             if cache_key is not None:
                 cache = self._dispatch_cache
                 if len(cache) >= _DISPATCH_CACHE_MAX:
                     cache.clear()
-                cache[cache_key] = (selected, getattr(self._backends[selected], func_name))
-            return selected
+                cache[cache_key] = (selected, impl)
+            return selected, impl
 
         # Check for thread-local override first
         if override:
@@ -268,7 +261,7 @@ class BackendRegistry:
                 failures[override] = f"{result.failed_param}: {result.failure_reason}"
             else:
                 logger.debug("Backend %s selected for %s (override)", override, func_name)
-                return override
+                return override, getattr(self._backends[override], func_name)
 
         # Try backends in priority order
         for backend_name in self._priority:
@@ -287,6 +280,35 @@ class BackendRegistry:
             return _remember(backend_name)
 
         raise NoCapableBackendError(func_name, failures)
+
+    def get_capable_backend(
+        self,
+        func_name: str,
+        kwargs: Mapping[str, Any] | None = None,
+    ) -> str:
+        """Find the best backend that can handle a function call.
+
+        Args:
+            func_name: Function name
+            kwargs: Keyword arguments for constraint validation (empty/None skips validation)
+
+        Returns:
+            Backend name that will handle the function
+
+        Raises:
+            NoCapableBackendError: If no backend can handle the call
+        """
+        override = getattr(self._thread_local, "backend_override", None)
+        cache_key = None
+        if kwargs:
+            sig = _kwargs_cache_key(kwargs)
+            if sig is not None:
+                cache_key = (func_name, None, override, sig)
+                cached = self._dispatch_cache.get(cache_key)
+                if cached is not None:
+                    return cached[0]
+
+        return self._select_capable_backend(func_name, kwargs, override, cache_key)[0]
 
     def get_implementation(
         self,
@@ -338,8 +360,7 @@ class BackendRegistry:
                 cache[cache_key] = (backend, impl)
             return impl
 
-        selected_backend = self.get_capable_backend(func_name, kwargs)
-        return getattr(self._backends[selected_backend], func_name)
+        return self._select_capable_backend(func_name, kwargs, override, cache_key)[1]
 
     @contextmanager
     def use_backend(self, backend_name: str):

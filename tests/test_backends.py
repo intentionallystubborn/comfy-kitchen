@@ -257,3 +257,98 @@ class TestDispatchCache:
         reg.get_implementation("op", kwargs={"x": t_contig, "flag": True})
         reg.get_implementation("op", kwargs={"x": t_noncontig, "flag": True})
         assert len(reg._dispatch_cache) == 4
+
+    def test_cache_key_supports_primitive_lists_and_tuples(self, monkeypatch):
+        import sys
+        from comfy_kitchen.constraints import FunctionConstraints, ParamConstraint
+        from comfy_kitchen.registry import BackendRegistry, _kwargs_cache_key
+
+        reg_mod = sys.modules["comfy_kitchen.registry"]
+        reg = BackendRegistry()
+
+        class Mod:
+            @staticmethod
+            def op(**kwargs):
+                return "ok"
+
+        reg.register(
+            "eager",
+            Mod,
+            {"op": FunctionConstraints(params={"x": ParamConstraint(dtypes=frozenset({torch.float32}))})},
+        )
+        calls = 0
+        orig = reg_mod.validate_function_call
+
+        def counted(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig(*args, **kwargs)
+
+        monkeypatch.setattr(reg_mod, "validate_function_call", counted)
+        kw_list = {"x": torch.zeros(2, dtype=torch.float32), "kernel_size": [3, 7, 7], "is_causal": [False, False, False]}
+        reg.get_implementation("op", kwargs=kw_list)
+        reg.get_implementation("op", kwargs=kw_list)
+        assert calls == 1
+
+        k_list_bool = _kwargs_cache_key({"a": [True]})
+        k_list_int = _kwargs_cache_key({"a": [1]})
+        k_tuple_bool = _kwargs_cache_key({"a": (True,)})
+        assert k_list_bool is not None
+        assert k_list_bool != k_list_int
+        assert k_list_bool != k_tuple_bool
+        assert _kwargs_cache_key({"a": [float("nan")]}) is None
+        assert _kwargs_cache_key({"a": [object()]}) is None
+
+    def test_get_implementation_miss_computes_key_once(self, monkeypatch):
+        import sys
+        from comfy_kitchen.constraints import FunctionConstraints
+        from comfy_kitchen.registry import BackendRegistry
+
+        reg_mod = sys.modules["comfy_kitchen.registry"]
+        reg = BackendRegistry()
+
+        class Mod:
+            @staticmethod
+            def op(**kwargs):
+                return "ok"
+
+        reg.register("eager", Mod, {"op": FunctionConstraints()})
+        key_calls = 0
+        orig = reg_mod._kwargs_cache_key
+
+        def counted(kwargs):
+            nonlocal key_calls
+            key_calls += 1
+            return orig(kwargs)
+
+        monkeypatch.setattr(reg_mod, "_kwargs_cache_key", counted)
+        reg.get_implementation("op", kwargs={"x": torch.zeros(2, dtype=torch.float32)})
+        assert key_calls == 1
+
+    def test_direct_dispatch_bypass_respects_modes_and_subclasses(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.overrides import TorchFunctionMode
+
+        plain = torch.zeros(2, dtype=torch.float32)
+        assert ck._can_bypass_torch_ops(plain) is True
+        assert ck._can_bypass_torch_ops(plain, None) is True
+
+        param = torch.nn.Parameter(plain)
+        assert ck._can_bypass_torch_ops(param) is False
+
+        class DummySubclass(torch.Tensor):
+            pass
+
+        sub = DummySubclass(plain)
+        assert ck._can_bypass_torch_ops(sub) is False
+
+        with FakeTensorMode():
+            fake = torch.zeros(2, dtype=torch.float32)
+            assert ck._can_bypass_torch_ops(fake) is False
+
+        class NoOpMode(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                return func(*args, **(kwargs or {}))
+
+        with NoOpMode():
+            assert ck._can_bypass_torch_ops(plain) is False

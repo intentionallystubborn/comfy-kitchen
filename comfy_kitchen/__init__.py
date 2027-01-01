@@ -182,6 +182,23 @@ __all__ = [
 # =============================================================================
 
 
+_Tensor = torch.Tensor
+_is_compiling = torch.compiler.is_compiling
+_len_torch_dispatch_stack = torch._C._len_torch_dispatch_stack
+_is_torch_function_mode_enabled = torch._C._is_torch_function_mode_enabled
+
+
+def _can_bypass_torch_ops(*tensors: torch.Tensor | None) -> bool:
+    """True when we can call the registry backend directly without torch.ops overhead."""
+    if _is_compiling() or _len_torch_dispatch_stack() or _is_torch_function_mode_enabled():
+        return False
+    tensor_t = _Tensor
+    for t in tensors:  # noqa: SIM110
+        if t is not None and type(t) is not tensor_t:
+            return False
+    return True
+
+
 def _call_backend(name: str, kwargs: dict):
     """Dispatch a thin public wrapper whose signature matches its backends."""
     impl = registry.get_implementation(name, kwargs=kwargs)
@@ -262,18 +279,46 @@ def sol_attn(
     Returns:
         ``(B, T, H, D)`` attention output, one row per query.
     """
+    sink_blocks_arg = [0, 0] if sink_blocks is None else list(sink_blocks)
+    sink_q_arg = [0, 0] if sink_q is None else list(sink_q)
+    topk_ratio_f = float(topk_ratio)
+    tail_b = bool(tail)
+    token_aug_i = int(token_aug)
+    q_offset_i = int(q_offset)
+    key_order_from_arg = None if key_order_from is None else int(key_order_from)
+    if _can_bypass_torch_ops(q, k, v, key_bias, block_len, coarse_gate):
+        return _call_backend(
+            "sol_attn",
+            {
+                "q": q,
+                "k": k,
+                "v": v,
+                "tau": tau,
+                "scale": scale,
+                "sink_blocks": sink_blocks_arg,
+                "sink_q": sink_q_arg,
+                "key_bias": key_bias,
+                "topk_ratio": topk_ratio_f,
+                "tail": tail_b,
+                "block_len": block_len,
+                "coarse_gate": coarse_gate,
+                "token_aug": token_aug_i,
+                "q_offset": q_offset_i,
+                "key_order_from": key_order_from_arg,
+            },
+        )
     return torch.ops.comfy_kitchen.sol_attn(
         q, k, v, tau, scale,
-        [0, 0] if sink_blocks is None else list(sink_blocks),
-        [0, 0] if sink_q is None else list(sink_q),
+        sink_blocks_arg,
+        sink_q_arg,
         key_bias,
-        float(topk_ratio),
-        bool(tail),
+        topk_ratio_f,
+        tail_b,
         block_len,
         coarse_gate,
-        int(token_aug),
-        int(q_offset),
-        None if key_order_from is None else int(key_order_from),
+        token_aug_i,
+        q_offset_i,
+        key_order_from_arg,
     )
 
 
@@ -377,6 +422,18 @@ def na3d(
         is_causal = [False, False, False]
     elif isinstance(is_causal, bool):
         is_causal = [is_causal] * 3
+    if _can_bypass_torch_ops(q, k, v):
+        return _call_backend(
+            "na3d",
+            {
+                "q": q,
+                "k": k,
+                "v": v,
+                "kernel_size": kernel_size,
+                "is_causal": is_causal,
+                "scale": scale,
+            },
+        )
     return torch.ops.comfy_kitchen.na3d(q, k, v, kernel_size, is_causal, scale)
 
 
@@ -402,10 +459,24 @@ def na2d(
         raise ValueError(f"na2d kernel_size must have 2 elements, got {len(kernel_size)}")
     if len(is_causal) != 2:
         raise ValueError(f"na2d is_causal must have 2 elements, got {len(is_causal)}")
-    out = torch.ops.comfy_kitchen.na3d(
-        q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1),
-        [1, *kernel_size], [False, *is_causal], scale,
-    )
+    q_u, k_u, v_u = q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1)
+    if _can_bypass_torch_ops(q_u, k_u, v_u):
+        out = _call_backend(
+            "na3d",
+            {
+                "q": q_u,
+                "k": k_u,
+                "v": v_u,
+                "kernel_size": [1, *kernel_size],
+                "is_causal": [False, *is_causal],
+                "scale": scale,
+            },
+        )
+    else:
+        out = torch.ops.comfy_kitchen.na3d(
+            q_u, k_u, v_u,
+            [1, *kernel_size], [False, *is_causal], scale,
+        )
     return out.squeeze(1)
 
 
@@ -447,6 +518,20 @@ def window_attention(
     kw = [int(ww) for _, ww in windows]
     if temporal_window is None:
         temporal_window = k.shape[1]
+    if _can_bypass_torch_ops(q, k, v):
+        return _call_backend(
+            "window_attention",
+            {
+                "q": q,
+                "k": k,
+                "v": v,
+                "kh": kh,
+                "kw": kw,
+                "temporal_window": temporal_window,
+                "clamp": clamp,
+                "scale": scale,
+            },
+        )
     return torch.ops.comfy_kitchen.window_attention(q, k, v, kh, kw, temporal_window, clamp, scale)
 
 
@@ -467,6 +552,8 @@ def adaln(
     Returns:
         Normalized and modulated tensor with the same shape as x
     """
+    if _can_bypass_torch_ops(x, scale, shift):
+        return _call_backend("adaln", {"x": x, "scale": scale, "shift": shift, "eps": eps})
     return torch.ops.comfy_kitchen.adaln(x, scale, shift, eps)
 
 
@@ -548,6 +635,8 @@ def rms_adaln(
     Returns:
         Normalized and modulated tensor with the same shape as x
     """
+    if _can_bypass_torch_ops(x, scale, shift):
+        return _call_backend("rms_adaln", {"x": x, "scale": scale, "shift": shift, "eps": eps})
     return torch.ops.comfy_kitchen.rms_adaln(x, scale, shift, eps)
 
 
@@ -566,6 +655,11 @@ def quantize_per_tensor_fp8(
     Returns:
         Quantized FP8 tensor
     """
+    if _can_bypass_torch_ops(x, scale):
+        return _call_backend(
+            "quantize_per_tensor_fp8",
+            {"x": x, "scale": scale, "output_type": output_type},
+        )
     dtype_code = DTYPE_TO_CODE[output_type]
     return torch.ops.comfy_kitchen.quantize_fp8(x, scale, dtype_code)
 
@@ -585,6 +679,11 @@ def dequantize_per_tensor_fp8(
     Returns:
         Dequantized tensor in specified output format
     """
+    if _can_bypass_torch_ops(x, scale):
+        return _call_backend(
+            "dequantize_per_tensor_fp8",
+            {"x": x, "scale": scale, "output_type": output_type},
+        )
     dtype_code = DTYPE_TO_CODE[output_type]
     return torch.ops.comfy_kitchen.dequantize_fp8(x, scale, dtype_code)
 
@@ -630,6 +729,17 @@ def quantize_nvfp4(
     Returns:
         Tuple of (quantized_tensor, block_scales)
     """
+    if _can_bypass_torch_ops(x, per_tensor_scale):
+        return _call_backend(
+            "quantize_nvfp4",
+            {
+                "x": x,
+                "per_tensor_scale": per_tensor_scale,
+                "epsilon": epsilon,
+                "pad_16x": pad_16x,
+                "hi_first": hi_first,
+            },
+        )
     return torch.ops.comfy_kitchen.quantize_nvfp4(x, per_tensor_scale, epsilon, pad_16x, hi_first)
 
 
@@ -654,6 +764,17 @@ def dequantize_nvfp4(
     Returns:
         Dequantized tensor in specified output format
     """
+    if _can_bypass_torch_ops(qx, per_tensor_scale, block_scales):
+        return _call_backend(
+            "dequantize_nvfp4",
+            {
+                "qx": qx,
+                "per_tensor_scale": per_tensor_scale,
+                "block_scales": block_scales,
+                "output_type": output_type,
+                "hi_first": hi_first,
+            },
+        )
     dtype_code = DTYPE_TO_CODE[output_type]
     return torch.ops.comfy_kitchen.dequantize_nvfp4(qx, per_tensor_scale, block_scales, dtype_code, hi_first)
 
@@ -689,6 +810,23 @@ def scaled_mm_nvfp4(
     """
     if out_dtype is None:
         out_dtype = torch.bfloat16
+    if _can_bypass_torch_ops(
+        a, b, tensor_scale_a, tensor_scale_b, block_scale_a, block_scale_b, bias, alpha
+    ):
+        return _call_backend(
+            "scaled_mm_nvfp4",
+            {
+                "a": a,
+                "b": b,
+                "tensor_scale_a": tensor_scale_a,
+                "tensor_scale_b": tensor_scale_b,
+                "block_scale_a": block_scale_a,
+                "block_scale_b": block_scale_b,
+                "bias": bias,
+                "out_dtype": out_dtype,
+                "alpha": alpha,
+            },
+        )
     dtype_code = DTYPE_TO_CODE[out_dtype]
     return torch.ops.comfy_kitchen.scaled_mm_nvfp4(
         a, b, tensor_scale_a, tensor_scale_b,
@@ -713,6 +851,8 @@ def quantize_mxfp8(
         - quantized_fp8_tensor: FP8 E4M3 data of shape (M, K)
         - block_scales_e8m0: E8M0 scales in swizzled layout
     """
+    if _can_bypass_torch_ops(x):
+        return _call_backend("quantize_mxfp8", {"x": x, "pad_32x": pad_32x})
     return torch.ops.comfy_kitchen.quantize_mxfp8(x, pad_32x)
 
 
@@ -731,6 +871,11 @@ def dequantize_mxfp8(
     Returns:
         Dequantized tensor in specified output format
     """
+    if _can_bypass_torch_ops(qx, block_scales):
+        return _call_backend(
+            "dequantize_mxfp8",
+            {"qx": qx, "block_scales": block_scales, "output_type": output_type},
+        )
     dtype_code = DTYPE_TO_CODE[output_type]
     return torch.ops.comfy_kitchen.dequantize_mxfp8(qx, block_scales, dtype_code)
 
@@ -760,6 +905,18 @@ def scaled_mm_mxfp8(
     """
     if out_dtype is None:
         out_dtype = torch.bfloat16
+    if _can_bypass_torch_ops(a, b, block_scale_a, block_scale_b, bias):
+        return _call_backend(
+            "scaled_mm_mxfp8",
+            {
+                "a": a,
+                "b": b,
+                "block_scale_a": block_scale_a,
+                "block_scale_b": block_scale_b,
+                "bias": bias,
+                "out_dtype": out_dtype,
+            },
+        )
     dtype_code = DTYPE_TO_CODE[out_dtype]
     return torch.ops.comfy_kitchen.scaled_mm_mxfp8(
         a, b, block_scale_a, block_scale_b, bias, dtype_code
@@ -881,6 +1038,8 @@ def apply_rope(
     Returns:
         Tuple of (transformed_query, transformed_key)
     """
+    if _can_bypass_torch_ops(xq, xk, freqs_cis):
+        return _call_backend("apply_rope", {"xq": xq, "xk": xk, "freqs_cis": freqs_cis})
     return torch.ops.comfy_kitchen.apply_rope(xq, xk, freqs_cis)
 
 
@@ -888,7 +1047,10 @@ def apply_rope_(
     xq: torch.Tensor, xk: torch.Tensor, freqs_cis: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply interleaved RoPE in place (inference only)."""
-    torch.ops.comfy_kitchen.apply_rope_(xq, xk, freqs_cis)
+    if _can_bypass_torch_ops(xq, xk, freqs_cis):
+        _call_backend("apply_rope_", {"xq": xq, "xk": xk, "freqs_cis": freqs_cis})
+    else:
+        torch.ops.comfy_kitchen.apply_rope_(xq, xk, freqs_cis)
     return xq, xk
 
 
@@ -915,6 +1077,18 @@ def rms_rope(
     Returns:
         Tuple of normalized and rotated (query, key) tensors.
     """
+    if _can_bypass_torch_ops(q, k, freqs_cis, q_scale, k_scale):
+        return _call_backend(
+            "rms_rope",
+            {
+                "q": q,
+                "k": k,
+                "freqs_cis": freqs_cis,
+                "q_scale": q_scale,
+                "k_scale": k_scale,
+                "epsilon": epsilon,
+            },
+        )
     return torch.ops.comfy_kitchen.rms_rope(q, k, freqs_cis, q_scale, k_scale, epsilon)
 
 
@@ -924,7 +1098,20 @@ def rms_rope_(
     epsilon: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply RMSNorm and interleaved RoPE in place (inference only)."""
-    torch.ops.comfy_kitchen.rms_rope_(q, k, freqs_cis, q_scale, k_scale, epsilon)
+    if _can_bypass_torch_ops(q, k, freqs_cis, q_scale, k_scale):
+        _call_backend(
+            "rms_rope_",
+            {
+                "q": q,
+                "k": k,
+                "freqs_cis": freqs_cis,
+                "q_scale": q_scale,
+                "k_scale": k_scale,
+                "epsilon": epsilon,
+            },
+        )
+    else:
+        torch.ops.comfy_kitchen.rms_rope_(q, k, freqs_cis, q_scale, k_scale, epsilon)
     return q, k
 
 
@@ -935,6 +1122,11 @@ def rms_rope1(
     epsilon: float = 1e-6,
 ) -> torch.Tensor:
     """Apply per-head RMSNorm followed by interleaved RoPE to a single tensor."""
+    if _can_bypass_torch_ops(x, freqs_cis, scale):
+        return _call_backend(
+            "rms_rope1",
+            {"x": x, "freqs_cis": freqs_cis, "scale": scale, "epsilon": epsilon},
+        )
     return torch.ops.comfy_kitchen.rms_rope1(x, freqs_cis, scale, epsilon)
 
 
@@ -943,7 +1135,13 @@ def rms_rope1_(
     epsilon: float = 1e-6,
 ) -> torch.Tensor:
     """Apply RMSNorm and interleaved RoPE in place (inference only)."""
-    torch.ops.comfy_kitchen.rms_rope1_(x, freqs_cis, scale, epsilon)
+    if _can_bypass_torch_ops(x, freqs_cis, scale):
+        _call_backend(
+            "rms_rope1_",
+            {"x": x, "freqs_cis": freqs_cis, "scale": scale, "epsilon": epsilon},
+        )
+    else:
+        torch.ops.comfy_kitchen.rms_rope1_(x, freqs_cis, scale, epsilon)
     return x
 
 
@@ -962,6 +1160,19 @@ def rms_rope_split_half(
     restricts the rotation to a head-dim prefix (partial rotary; the norm
     always spans the full head_dim); 0 rotates everything.
     """
+    if _can_bypass_torch_ops(q, k, freqs_cis, q_scale, k_scale):
+        return _call_backend(
+            "rms_rope_split_half",
+            {
+                "q": q,
+                "k": k,
+                "freqs_cis": freqs_cis,
+                "q_scale": q_scale,
+                "k_scale": k_scale,
+                "epsilon": epsilon,
+                "rot_dim": rot_dim,
+            },
+        )
     return torch.ops.comfy_kitchen.rms_rope_split_half(q, k, freqs_cis, q_scale, k_scale, epsilon, rot_dim)
 
 
@@ -975,9 +1186,23 @@ def rms_rope_split_half_(
     rot_dim restricts the rotation to a head-dim prefix (partial rotary; the
     norm always spans the full head_dim); 0 rotates everything.
     """
-    torch.ops.comfy_kitchen.rms_rope_split_half_(
-        q, k, freqs_cis, q_scale, k_scale, epsilon, rot_dim
-    )
+    if _can_bypass_torch_ops(q, k, freqs_cis, q_scale, k_scale):
+        _call_backend(
+            "rms_rope_split_half_",
+            {
+                "q": q,
+                "k": k,
+                "freqs_cis": freqs_cis,
+                "q_scale": q_scale,
+                "k_scale": k_scale,
+                "epsilon": epsilon,
+                "rot_dim": rot_dim,
+            },
+        )
+    else:
+        torch.ops.comfy_kitchen.rms_rope_split_half_(
+            q, k, freqs_cis, q_scale, k_scale, epsilon, rot_dim
+        )
     return q, k
 
 
@@ -991,6 +1216,11 @@ def rms_rope_split_half1(
 
     Split-half layout: pair k uses elements [k] and [k + head_dim//2].
     """
+    if _can_bypass_torch_ops(x, freqs_cis, scale):
+        return _call_backend(
+            "rms_rope_split_half1",
+            {"x": x, "freqs_cis": freqs_cis, "scale": scale, "epsilon": epsilon},
+        )
     return torch.ops.comfy_kitchen.rms_rope_split_half1(x, freqs_cis, scale, epsilon)
 
 
@@ -999,7 +1229,13 @@ def rms_rope_split_half1_(
     epsilon: float = 1e-6,
 ) -> torch.Tensor:
     """Apply RMSNorm and split-half RoPE in place (inference only)."""
-    torch.ops.comfy_kitchen.rms_rope_split_half1_(x, freqs_cis, scale, epsilon)
+    if _can_bypass_torch_ops(x, freqs_cis, scale):
+        _call_backend(
+            "rms_rope_split_half1_",
+            {"x": x, "freqs_cis": freqs_cis, "scale": scale, "epsilon": epsilon},
+        )
+    else:
+        torch.ops.comfy_kitchen.rms_rope_split_half1_(x, freqs_cis, scale, epsilon)
     return x
 
 
@@ -1018,12 +1254,17 @@ def apply_rope1(
     Returns:
         Transformed tensor
     """
+    if _can_bypass_torch_ops(x, freqs_cis):
+        return _call_backend("apply_rope1", {"x": x, "freqs_cis": freqs_cis})
     return torch.ops.comfy_kitchen.apply_rope1(x, freqs_cis)
 
 
 def apply_rope1_(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
     """Apply interleaved RoPE in place (inference only)."""
-    torch.ops.comfy_kitchen.apply_rope1_(x, freqs_cis)
+    if _can_bypass_torch_ops(x, freqs_cis):
+        _call_backend("apply_rope1_", {"x": x, "freqs_cis": freqs_cis})
+    else:
+        torch.ops.comfy_kitchen.apply_rope1_(x, freqs_cis)
     return x
 
 
@@ -1048,6 +1289,8 @@ def apply_rope_split_half(
     Returns:
         Tuple of (transformed_query, transformed_key)
     """
+    if _can_bypass_torch_ops(xq, xk, freqs_cis):
+        return _call_backend("apply_rope_split_half", {"xq": xq, "xk": xk, "freqs_cis": freqs_cis})
     return torch.ops.comfy_kitchen.apply_rope_split_half(xq, xk, freqs_cis)
 
 
@@ -1055,7 +1298,10 @@ def apply_rope_split_half_(
     xq: torch.Tensor, xk: torch.Tensor, freqs_cis: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply split-half RoPE in place (inference only)."""
-    torch.ops.comfy_kitchen.apply_rope_split_half_(xq, xk, freqs_cis)
+    if _can_bypass_torch_ops(xq, xk, freqs_cis):
+        _call_backend("apply_rope_split_half_", {"xq": xq, "xk": xk, "freqs_cis": freqs_cis})
+    else:
+        torch.ops.comfy_kitchen.apply_rope_split_half_(xq, xk, freqs_cis)
     return xq, xk
 
 
@@ -1078,6 +1324,8 @@ def apply_rope_split_half1(
     Returns:
         Transformed tensor
     """
+    if _can_bypass_torch_ops(x, freqs_cis):
+        return _call_backend("apply_rope_split_half1", {"x": x, "freqs_cis": freqs_cis})
     return torch.ops.comfy_kitchen.apply_rope_split_half1(x, freqs_cis)
 
 
@@ -1085,7 +1333,10 @@ def apply_rope_split_half1_(
     x: torch.Tensor, freqs_cis: torch.Tensor
 ) -> torch.Tensor:
     """Apply split-half RoPE in place (inference only)."""
-    torch.ops.comfy_kitchen.apply_rope_split_half1_(x, freqs_cis)
+    if _can_bypass_torch_ops(x, freqs_cis):
+        _call_backend("apply_rope_split_half1_", {"x": x, "freqs_cis": freqs_cis})
+    else:
+        torch.ops.comfy_kitchen.apply_rope_split_half1_(x, freqs_cis)
     return x
 
 
@@ -1112,6 +1363,8 @@ def quantize_int8_rowwise(
 
 def dequantize_int8_simple(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Dequantize INT8 tensor with scale."""
+    if _can_bypass_torch_ops(q, scale):
+        return _call_backend("dequantize_int8_simple", {"q": q, "scale": scale})
     return torch.ops.comfy_kitchen.dequantize_int8_simple(q, scale)
 
 

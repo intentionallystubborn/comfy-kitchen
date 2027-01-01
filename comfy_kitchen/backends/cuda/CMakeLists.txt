@@ -221,6 +221,9 @@ else()
 endif()
 
 target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_kitchen_cuda_kernels>)
+if(EXISTS "${COMFY_CUTLASS_DIR}/cutlass/version.h")
+    target_compile_definitions(_C PRIVATE COMFY_HAVE_CUTLASS)
+endif()
 
 # TMA/WGMMA/UMMA require architecture-specific images. Compile the same unit
 # once per requested, validated architecture; generic/SM120 kernels stay in the

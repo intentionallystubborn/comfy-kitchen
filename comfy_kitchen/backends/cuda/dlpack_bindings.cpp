@@ -5273,9 +5273,489 @@ bool deltanet_conv_deferred(
 
 void register_int8_decode(nb::module_& m);
 
+// =============================================================================
+// Direct data_ptr() bindings (avoid per-tensor DLPack capsule allocation)
+// =============================================================================
+
+void quantize_per_tensor_fp8_ptr(
+    uintptr_t input,
+    uintptr_t scale,
+    uintptr_t output,
+    int input_dtype_code,
+    int output_dtype_code,
+    int64_t numel,
+    uintptr_t stream_ptr) {
+    if (input_dtype_code < 0 || input_dtype_code > 2) {
+        throw std::runtime_error("Unsupported input dtype for quantize_per_tensor_fp8");
+    }
+    if (output_dtype_code < 5 || output_dtype_code > 6) {
+        throw std::runtime_error("Unsupported output dtype for quantize_per_tensor_fp8");
+    }
+    launch_quantize_fp8_kernel(
+        reinterpret_cast<const void*>(input),
+        reinterpret_cast<void*>(output),
+        reinterpret_cast<const void*>(scale),
+        numel, input_dtype_code, output_dtype_code,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void dequantize_per_tensor_fp8_ptr(
+    uintptr_t input,
+    uintptr_t scale,
+    uintptr_t output,
+    int input_dtype_code,
+    int output_dtype_code,
+    int64_t numel,
+    uintptr_t stream_ptr) {
+    if (input_dtype_code != 5 && input_dtype_code != 6) {
+        throw std::runtime_error("Unsupported input dtype code for dequantize_per_tensor_fp8 (must be 5 or 6)");
+    }
+    if (output_dtype_code < 0 || output_dtype_code > 2) {
+        throw std::runtime_error("Unsupported output dtype for dequantize_per_tensor_fp8 (must be float32, float16, or bfloat16)");
+    }
+    launch_dequantize_fp8_kernel(
+        reinterpret_cast<const void*>(input),
+        reinterpret_cast<void*>(output),
+        reinterpret_cast<const void*>(scale),
+        numel, input_dtype_code, output_dtype_code,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void quantize_nvfp4_ptr(
+    uintptr_t input,
+    uintptr_t global_scale,
+    uintptr_t output,
+    uintptr_t block_scales,
+    int64_t num_rows,
+    int64_t num_cols,
+    int64_t orig_rows,
+    int64_t orig_cols,
+    float epsilon,
+    int input_dtype_code,
+    bool hi_first,
+    uintptr_t stream_ptr) {
+    if (input_dtype_code < 0 || input_dtype_code > 2) {
+        throw std::runtime_error("Unsupported input dtype for FP4 quantization (must be float32, float16, or bfloat16)");
+    }
+    launch_quantize_nvfp4_kernel(
+        reinterpret_cast<const void*>(input),
+        reinterpret_cast<const void*>(global_scale),
+        reinterpret_cast<void*>(output),
+        reinterpret_cast<void*>(block_scales),
+        num_rows, num_cols, orig_rows, orig_cols,
+        epsilon, input_dtype_code, hi_first,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void dequantize_nvfp4_ptr(
+    uintptr_t input,
+    uintptr_t global_scale,
+    uintptr_t block_scales,
+    uintptr_t output,
+    int64_t num_rows,
+    int64_t num_cols,
+    int output_dtype_code,
+    bool hi_first,
+    uintptr_t stream_ptr) {
+    if (output_dtype_code < 0 || output_dtype_code > 2) {
+        throw std::runtime_error("Unsupported output dtype for FP4 dequantization (must be float32, float16, or bfloat16)");
+    }
+    launch_dequantize_nvfp4_kernel(
+        reinterpret_cast<const void*>(input),
+        reinterpret_cast<const void*>(global_scale),
+        reinterpret_cast<const void*>(block_scales),
+        reinterpret_cast<void*>(output),
+        num_rows, num_cols, output_dtype_code, hi_first,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void quantize_mxfp8_ptr(
+    uintptr_t input,
+    uintptr_t output,
+    uintptr_t block_scales,
+    int64_t num_rows,
+    int64_t num_cols,
+    int64_t orig_rows,
+    int64_t orig_cols,
+    int input_dtype_code,
+    uintptr_t stream_ptr) {
+    if (input_dtype_code < 0 || input_dtype_code > 2) {
+        throw std::runtime_error("Unsupported input dtype for MXFP8 quantization (must be float32, float16, or bfloat16)");
+    }
+    launch_quantize_mxfp8_kernel(
+        reinterpret_cast<const void*>(input),
+        reinterpret_cast<void*>(output),
+        reinterpret_cast<void*>(block_scales),
+        num_rows, num_cols, orig_rows, orig_cols,
+        input_dtype_code,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void adaln_ptr(
+    uintptr_t x,
+    uintptr_t scale,
+    uintptr_t shift,
+    uintptr_t out,
+    int64_t N,
+    int64_t D,
+    int64_t scale_group,
+    int64_t shift_group,
+    float eps,
+    int dtype_code,
+    bool subtract_mean,
+    uintptr_t stream_ptr) {
+    launch_adaln_kernel(
+        reinterpret_cast<const void*>(x),
+        reinterpret_cast<const void*>(scale),
+        reinterpret_cast<const void*>(shift),
+        reinterpret_cast<void*>(out),
+        N, D, scale_group, shift_group, eps, dtype_code, subtract_mean,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void quantize_int8_rowwise_ptr(
+    uintptr_t input,
+    uintptr_t output,
+    uintptr_t scales,
+    int64_t M,
+    int64_t K,
+    int input_dtype_code,
+    bool stochastic,
+    uint64_t seed,
+    uintptr_t stream_ptr) {
+    if (input_dtype_code < 0 || input_dtype_code > 2) {
+        throw std::runtime_error("Unsupported input dtype for INT8 rowwise quantization");
+    }
+    launch_quantize_int8_rowwise_kernel(
+        reinterpret_cast<const void*>(input),
+        reinterpret_cast<void*>(output),
+        reinterpret_cast<void*>(scales),
+        M, K, input_dtype_code, stochastic, seed,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void cublas_gemm_int8_ptr(
+    uintptr_t a,
+    uintptr_t b,
+    uintptr_t c,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    uintptr_t workspace,
+    int64_t workspace_size,
+    uintptr_t stream_ptr) {
+    auto& runtime = comfy::CublasLtRuntime::instance();
+    if (!runtime.is_available()) {
+        throw std::runtime_error("cuBLASLt not available: " + runtime.error_message());
+    }
+    launch_cublas_gemm_int8_kernel(
+        reinterpret_cast<const void*>(a),
+        reinterpret_cast<const void*>(b),
+        reinterpret_cast<void*>(c),
+        M, N, K,
+        reinterpret_cast<void*>(workspace),
+        workspace_size > 0 ? workspace_size : 0,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void dequantize_int8_linear_ptr(
+    uintptr_t input,
+    uintptr_t x_scales,
+    uintptr_t weight_scales,
+    uintptr_t bias,
+    uintptr_t output,
+    int64_t M,
+    int64_t N,
+    int64_t weight_scales_size,
+    bool has_bias,
+    int output_dtype_code,
+    int bias_dtype_code,
+    uintptr_t stream_ptr) {
+    if (output_dtype_code < 0 || output_dtype_code > 2) {
+        throw std::runtime_error("Invalid INT8 linear output dtype code");
+    }
+    if (has_bias && (bias_dtype_code < 0 || bias_dtype_code > 2)) {
+        throw std::runtime_error("Unsupported bias dtype for INT8 linear");
+    }
+    launch_dequantize_int8_linear_kernel(
+        reinterpret_cast<const void*>(input),
+        reinterpret_cast<const void*>(x_scales),
+        reinterpret_cast<const void*>(weight_scales),
+        has_bias ? reinterpret_cast<const void*>(bias) : nullptr,
+        reinterpret_cast<void*>(output),
+        M, N, weight_scales_size, has_bias, output_dtype_code, bias_dtype_code,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void int8_gemv_dequant_ptr(
+    uintptr_t input,
+    uintptr_t weight,
+    uintptr_t x_scales,
+    uintptr_t weight_scales,
+    uintptr_t bias,
+    uintptr_t output,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t weight_scales_size,
+    bool has_bias,
+    int output_dtype_code,
+    int bias_dtype_code,
+    uintptr_t residual,
+    uintptr_t residual_scale,
+    uintptr_t stream_ptr) {
+    if (M != 1 && M != 2) {
+        throw std::runtime_error("INT8 GEMV dequant expects M == 1 or M == 2");
+    }
+    if (output_dtype_code < 0 || output_dtype_code > 2) {
+        throw std::runtime_error("Invalid INT8 GEMV output dtype code");
+    }
+    if (has_bias && (bias_dtype_code < 0 || bias_dtype_code > 2)) {
+        throw std::runtime_error("Unsupported bias dtype for INT8 GEMV");
+    }
+    const void* bias_p = (has_bias && bias != 0) ? reinterpret_cast<const void*>(bias) : nullptr;
+    const void* res_p = residual != 0 ? reinterpret_cast<const void*>(residual) : nullptr;
+    const void* res_s_p = res_p != nullptr ? reinterpret_cast<const void*>(residual_scale) : nullptr;
+    launch_int8_gemv_dequant_kernel(
+        reinterpret_cast<const void*>(input),
+        reinterpret_cast<const void*>(weight),
+        reinterpret_cast<const void*>(x_scales),
+        reinterpret_cast<const void*>(weight_scales),
+        bias_p,
+        reinterpret_cast<void*>(output),
+        M, N, K, weight_scales_size, bias_p != nullptr,
+        output_dtype_code, bias_dtype_code,
+        res_p, res_s_p,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void int8_linear_m1_ptr(
+    uintptr_t input,
+    uintptr_t q_scratch,
+    uintptr_t x_scales,
+    uintptr_t weight,
+    uintptr_t weight_scales,
+    uintptr_t bias,
+    uintptr_t output,
+    int64_t N,
+    int64_t K,
+    int64_t weight_scales_size,
+    bool has_bias,
+    int input_dtype_code,
+    int output_dtype_code,
+    int bias_dtype_code,
+    bool convrot,
+    int group_size,
+    int act_code,
+    uintptr_t act_weight,
+    float act_eps,
+    uintptr_t residual,
+    uintptr_t residual_scale,
+    uintptr_t stream_ptr) {
+    if (act_code != 0 && !convrot) {
+        throw std::runtime_error("INT8 M=1 linear input activation requires convrot");
+    }
+    if (input_dtype_code < 0 || input_dtype_code > 2) {
+        throw std::runtime_error("Unsupported input dtype for INT8 M=1 linear");
+    }
+    if (output_dtype_code < 0 || output_dtype_code > 2) {
+        throw std::runtime_error("Invalid INT8 M=1 linear output dtype code");
+    }
+    if (has_bias && (bias_dtype_code < 0 || bias_dtype_code > 2)) {
+        throw std::runtime_error("Unsupported bias dtype for INT8 M=1 linear");
+    }
+    if (convrot && (group_size != 256 || K % 256 != 0)) {
+        throw std::runtime_error("INT8 M=1 ConvRot linear requires group_size 256 and K divisible by 256");
+    }
+    if (residual != 0 && (K & 3) != 0) {
+        throw std::runtime_error("INT8 M=1 linear fused residual requires K divisible by 4");
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const void* bias_p = (has_bias && bias != 0) ? reinterpret_cast<const void*>(bias) : nullptr;
+    const void* res_p = residual != 0 ? reinterpret_cast<const void*>(residual) : nullptr;
+    const void* res_s_p = res_p != nullptr ? reinterpret_cast<const void*>(residual_scale) : nullptr;
+    if (convrot) {
+        launch_int8_gemv_convrot_fused_kernel(
+            reinterpret_cast<const void*>(input),
+            input_dtype_code,
+            act_code,
+            act_weight != 0 ? reinterpret_cast<const void*>(act_weight) : nullptr,
+            act_eps,
+            reinterpret_cast<const void*>(weight),
+            reinterpret_cast<const void*>(weight_scales),
+            bias_p,
+            bias_p != nullptr,
+            bias_dtype_code,
+            reinterpret_cast<void*>(output),
+            output_dtype_code,
+            N, K, weight_scales_size,
+            res_p, res_s_p,
+            stream);
+        return;
+    }
+    launch_quantize_int8_rowwise_kernel(
+        reinterpret_cast<const void*>(input),
+        reinterpret_cast<void*>(q_scratch),
+        reinterpret_cast<void*>(x_scales),
+        1, K, input_dtype_code, false, 0, stream);
+    launch_int8_gemv_dequant_kernel(
+        reinterpret_cast<const void*>(q_scratch),
+        reinterpret_cast<const void*>(weight),
+        reinterpret_cast<const void*>(x_scales),
+        reinterpret_cast<const void*>(weight_scales),
+        bias_p,
+        reinterpret_cast<void*>(output),
+        1, N, K, weight_scales_size, bias_p != nullptr,
+        output_dtype_code, bias_dtype_code,
+        res_p, res_s_p, stream);
+}
+
+void na3d_ptr(
+    uintptr_t q,
+    uintptr_t k,
+    uintptr_t v,
+    uintptr_t out,
+    int batch, int t_size, int h_size, int w_size,
+    int num_heads, int head_dim,
+    int kt, int kh, int kw,
+    int causal_t, int causal_h, int causal_w,
+    float scale,
+    int dtype_code,
+    uintptr_t stream_ptr) {
+    launch_na3d_kernel(
+        reinterpret_cast<const void*>(q),
+        reinterpret_cast<const void*>(k),
+        reinterpret_cast<const void*>(v),
+        reinterpret_cast<void*>(out),
+        batch, t_size, h_size, w_size, num_heads, head_dim,
+        kt, kh, kw, causal_t, causal_h, causal_w,
+        scale, dtype_code,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void apply_rope_ptr(
+    uintptr_t xq,
+    uintptr_t xk,
+    uintptr_t freqs,
+    uintptr_t xq_out,
+    uintptr_t xk_out,
+    int64_t batch, int64_t dim1, int64_t dim2, int64_t head_dim,
+    int64_t freqs_batch, int64_t freqs_dim1, int64_t freqs_dim2,
+    int64_t q_s0, int64_t q_s1, int64_t q_s2, int64_t q_s3,
+    int64_t k_s0, int64_t k_s1, int64_t k_s2, int64_t k_s3,
+    int64_t qo_s0, int64_t qo_s1, int64_t qo_s2, int64_t qo_s3,
+    int64_t ko_s0, int64_t ko_s1, int64_t ko_s2, int64_t ko_s3,
+    int64_t fs0, int64_t fs1, int64_t fs2, int64_t fs3, int64_t fs4, int64_t fs5,
+    int input_dtype_code,
+    int freqs_dtype_code,
+    bool has_k,
+    bool split_half,
+    uintptr_t stream_ptr) {
+    if (head_dim == 0 || head_dim % 2 != 0) {
+        throw std::runtime_error("apply_rope requires a positive, even head dimension");
+    }
+    if (input_dtype_code != 1 && input_dtype_code != 2) {
+        throw std::runtime_error("apply_rope inputs and outputs must share an FP16/BF16 dtype");
+    }
+    if (freqs_dtype_code < 0 || freqs_dtype_code > 2) {
+        throw std::runtime_error("apply_rope frequencies must be FP32, FP16, or BF16");
+    }
+    launch_apply_rope_kernel(
+        reinterpret_cast<const void*>(xq),
+        has_k ? reinterpret_cast<const void*>(xk) : nullptr,
+        reinterpret_cast<const void*>(freqs),
+        reinterpret_cast<void*>(xq_out),
+        has_k ? reinterpret_cast<void*>(xk_out) : nullptr,
+        batch, dim1, dim2, head_dim,
+        freqs_batch, freqs_dim1, freqs_dim2,
+        q_s0, q_s1, q_s2, q_s3,
+        k_s0, k_s1, k_s2, k_s3,
+        qo_s0, qo_s1, qo_s2, qo_s3,
+        ko_s0, ko_s1, ko_s2, ko_s3,
+        fs0, fs1, fs2, fs3, fs4, fs5,
+        input_dtype_code, freqs_dtype_code, has_k, split_half,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void rms_rope_ptr(
+    uintptr_t q,
+    uintptr_t k,
+    uintptr_t freqs,
+    uintptr_t q_scale,
+    uintptr_t k_scale,
+    uintptr_t q_out,
+    uintptr_t k_out,
+    int64_t batch, int64_t dim1, int64_t dim2, int64_t head_dim, int64_t rot_dim,
+    int64_t freqs_batch, int64_t freqs_dim1, int64_t freqs_dim2,
+    int64_t q_s0, int64_t q_s1, int64_t q_s2, int64_t q_s3,
+    int64_t k_s0, int64_t k_s1, int64_t k_s2, int64_t k_s3,
+    int64_t qo_s0, int64_t qo_s1, int64_t qo_s2, int64_t qo_s3,
+    int64_t ko_s0, int64_t ko_s1, int64_t ko_s2, int64_t ko_s3,
+    int64_t fs0, int64_t fs1, int64_t fs2, int64_t fs3, int64_t fs4, int64_t fs5,
+    int64_t qs_stride, int64_t ks_stride,
+    float epsilon,
+    int input_dtype_code,
+    int freqs_dtype_code,
+    int scale_dtype_code,
+    bool has_k,
+    bool split_half,
+    uintptr_t stream_ptr) {
+    if (head_dim < 32 || head_dim % 32 != 0) {
+        throw std::runtime_error("native rms_rope requires head_dim to be a positive multiple of 32");
+    }
+    const int64_t rot = rot_dim > 0 ? rot_dim : head_dim;
+    if (rot % 2 != 0 || rot > head_dim) {
+        throw std::runtime_error("rms_rope rot_dim must be an even value <= head_dim");
+    }
+    if (input_dtype_code != 1 && input_dtype_code != 2) {
+        throw std::runtime_error("rms_rope Q/K inputs and outputs must share an FP16/BF16 dtype");
+    }
+    if (freqs_dtype_code < 0 || scale_dtype_code < 0) {
+        throw std::runtime_error("rms_rope frequencies/scales must be FP32, FP16, or BF16");
+    }
+    launch_rms_rope_kernel(
+        reinterpret_cast<const void*>(q),
+        has_k ? reinterpret_cast<const void*>(k) : nullptr,
+        reinterpret_cast<const void*>(freqs),
+        reinterpret_cast<const void*>(q_scale),
+        has_k ? reinterpret_cast<const void*>(k_scale) : nullptr,
+        reinterpret_cast<void*>(q_out),
+        has_k ? reinterpret_cast<void*>(k_out) : nullptr,
+        batch, dim1, dim2, head_dim, rot,
+        freqs_batch, freqs_dim1, freqs_dim2,
+        q_s0, q_s1, q_s2, q_s3,
+        k_s0, k_s1, k_s2, k_s3,
+        qo_s0, qo_s1, qo_s2, qo_s3,
+        ko_s0, ko_s1, ko_s2, ko_s3,
+        fs0, fs1, fs2, fs3, fs4, fs5,
+        qs_stride, ks_stride,
+        epsilon, input_dtype_code, freqs_dtype_code, scale_dtype_code,
+        has_k, split_half,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
 NB_MODULE(_C, m) {
     m.doc() = "comfy_kitchen CUDA kernels - nanobind + DLPack interface (NO PyTorch C++ dependencies)";
     register_int8_decode(m);
+#ifdef COMFY_HAVE_CUTLASS
+    m.attr("HAS_CUTLASS") = true;
+#else
+    m.attr("HAS_CUTLASS") = false;
+#endif
+    m.def("quantize_per_tensor_fp8_ptr", &quantize_per_tensor_fp8_ptr);
+    m.def("dequantize_per_tensor_fp8_ptr", &dequantize_per_tensor_fp8_ptr);
+    m.def("quantize_nvfp4_ptr", &quantize_nvfp4_ptr);
+    m.def("dequantize_nvfp4_ptr", &dequantize_nvfp4_ptr);
+    m.def("quantize_mxfp8_ptr", &quantize_mxfp8_ptr);
+    m.def("adaln_ptr", &adaln_ptr);
+    m.def("quantize_int8_rowwise_ptr", &quantize_int8_rowwise_ptr);
+    m.def("cublas_gemm_int8_ptr", &cublas_gemm_int8_ptr);
+    m.def("dequantize_int8_linear_ptr", &dequantize_int8_linear_ptr);
+    m.def("int8_gemv_dequant_ptr", &int8_gemv_dequant_ptr);
+    m.def("int8_linear_m1_ptr", &int8_linear_m1_ptr);
+    m.def("na3d_ptr", &na3d_ptr);
+    m.def("apply_rope_ptr", &apply_rope_ptr);
+    m.def("rms_rope_ptr", &rms_rope_ptr);
     
     m.def("quantize_per_tensor_fp8", &quantize_per_tensor_fp8,
           "Quantize to FP8 using nanobind ndarrays",

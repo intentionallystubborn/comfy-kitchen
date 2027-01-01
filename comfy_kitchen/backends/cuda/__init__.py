@@ -259,6 +259,7 @@ from comfy_kitchen.tensor.int8_utils import (  # noqa: E402
 )
 
 _CUBLASLT_AVAILABLE = _EXT_AVAILABLE and getattr(_C, "HAS_CUBLASLT", False)
+_HAS_CUTLASS = _EXT_AVAILABLE and getattr(_C, "HAS_CUTLASS", True)
 _empty_cuda_tensors: dict[tuple[str, int | None, torch.dtype], torch.Tensor] = {}
 _turing_device_cache: dict[int, bool] = {}
 _nvidia_16_series_device_cache: dict[int, bool] = {}
@@ -566,7 +567,7 @@ def _should_use_convrot_dequant_kernel(x: torch.Tensor, k: int, group_size: int)
 
 def get_cublas_workspace_size_bytes() -> int:
     """Return 32 MiB if using hopper, 4 MiB for all other architectures."""
-    if torch.cuda.get_device_properties(torch.cuda.current_device()).major >= 9:
+    if _cuda_device_capability(torch.cuda.current_device())[0] >= 9:
         return 33_554_432
     return 4_194_304
 
@@ -621,6 +622,30 @@ def _prefer_cublas_int8_fallback(
     return False
 
 
+_Tensor = torch.Tensor
+_strided = torch.strided
+_to_dlpack = torch.utils.dlpack.to_dlpack
+_cuda_current_device = torch.cuda.current_device
+_is_torch_function_mode_enabled = torch._C._is_torch_function_mode_enabled
+_cuda_get_current_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+
+
+def _raw_stream(tensor: torch.Tensor) -> int:
+    if _cuda_get_current_raw_stream is not None:
+        return _cuda_get_current_raw_stream(tensor.get_device())
+    return torch.cuda.current_stream(tensor.device).cuda_stream
+
+
+def _can_use_raw_ptr(*tensors: torch.Tensor) -> bool:
+    if _is_torch_function_mode_enabled():
+        return False
+    tensor_t = _Tensor
+    for t in tensors:
+        if type(t) is not tensor_t or not t.is_cuda or t.layout != _strided:
+            return False
+    return True
+
+
 def _wrap_for_dlpack(tensor: torch.Tensor):
     """Export tensor via DLPack without cross-stream sync.
 
@@ -636,10 +661,15 @@ def _wrap_for_dlpack(tensor: torch.Tensor):
     # The native capsule exporter is the last step of Tensor.__dlpack__.
     # For plain, strided tensors on the current CUDA device it can be called
     # directly, with the same storage lifetime and without stream negotiation.
-    if (type(tensor) is torch.Tensor and tensor.is_cuda and tensor.layout == torch.strided
-            and tensor.get_device() == torch.cuda.current_device() and not tensor.is_conj()
-            and not torch.overrides.has_torch_function_unary(tensor)):
-        return torch.utils.dlpack.to_dlpack(tensor)
+    if (
+        type(tensor) is _Tensor
+        and tensor.is_cuda
+        and tensor.layout == _strided
+        and tensor.get_device() == _cuda_current_device()
+        and not tensor.is_conj()
+        and not _is_torch_function_mode_enabled()
+    ):
+        return _to_dlpack(tensor)
     # Keep subclass overrides and PyTorch's diagnostics for other layouts.
     if tensor.requires_grad:
         tensor = tensor.detach()
@@ -658,16 +688,27 @@ def quantize_per_tensor_fp8(
     result_uint8 = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
 
     numel = x.numel()
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
-    _C.quantize_per_tensor_fp8(
-        _wrap_for_dlpack(x),
-        _wrap_for_dlpack(scale),
-        _wrap_for_dlpack(result_uint8),
-        input_dtype_code,
-        output_dtype_code,
-        numel,
-        stream_ptr,
-    )
+    stream_ptr = _raw_stream(x)
+    if _can_use_raw_ptr(x, scale, result_uint8):
+        _C.quantize_per_tensor_fp8_ptr(
+            x.data_ptr(),
+            scale.data_ptr(),
+            result_uint8.data_ptr(),
+            input_dtype_code,
+            output_dtype_code,
+            numel,
+            stream_ptr,
+        )
+    else:
+        _C.quantize_per_tensor_fp8(
+            _wrap_for_dlpack(x),
+            _wrap_for_dlpack(scale),
+            _wrap_for_dlpack(result_uint8),
+            input_dtype_code,
+            output_dtype_code,
+            numel,
+            stream_ptr,
+        )
 
     return result_uint8.view(output_type)
 
@@ -682,17 +723,27 @@ def dequantize_per_tensor_fp8(
 
     result = torch.empty(x.shape, dtype=output_type, device=x.device)
     numel = x.numel()
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
-
-    _C.dequantize_per_tensor_fp8(
-        _wrap_for_dlpack(x.view(torch.uint8)),
-        _wrap_for_dlpack(scale),
-        _wrap_for_dlpack(result),
-        input_dtype_code,
-        output_dtype_code,
-        numel,
-        stream_ptr,
-    )
+    stream_ptr = _raw_stream(x)
+    if _can_use_raw_ptr(x, scale, result):
+        _C.dequantize_per_tensor_fp8_ptr(
+            x.data_ptr(),
+            scale.data_ptr(),
+            result.data_ptr(),
+            input_dtype_code,
+            output_dtype_code,
+            numel,
+            stream_ptr,
+        )
+    else:
+        _C.dequantize_per_tensor_fp8(
+            _wrap_for_dlpack(x.view(torch.uint8)),
+            _wrap_for_dlpack(scale),
+            _wrap_for_dlpack(result),
+            input_dtype_code,
+            output_dtype_code,
+            numel,
+            stream_ptr,
+        )
 
     return result
 
@@ -709,7 +760,7 @@ def stochastic_rounding_fp8(
     if not rng.is_contiguous():
         rng = rng.contiguous()
 
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+    stream_ptr = _raw_stream(x)
     _C.stochastic_round_fp8(
         _wrap_for_dlpack(rng),
         _wrap_for_dlpack(x),
@@ -750,23 +801,41 @@ def quantize_nvfp4(
     # Initialize to zero to avoid garbage in padded regions
     scale_rows = roundup(num_rows, 128)
     scale_cols = roundup(num_cols // 16, 4)
-    sx_uint8 = torch.zeros((scale_rows, scale_cols), device=x.device, dtype=torch.uint8)
+    if scale_rows == num_rows and scale_cols == num_cols // 16:
+        sx_uint8 = torch.empty((scale_rows, scale_cols), device=x.device, dtype=torch.uint8)
+    else:
+        sx_uint8 = torch.zeros((scale_rows, scale_cols), device=x.device, dtype=torch.uint8)
 
-    # Reshape scalar to 1D for nanobind compatibility
-    if per_tensor_scale.dim() == 0:
-        per_tensor_scale = per_tensor_scale.reshape(1)
-
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
-    _C.quantize_nvfp4(
-        _wrap_for_dlpack(x),
-        _wrap_for_dlpack(per_tensor_scale),
-        _wrap_for_dlpack(qx),
-        _wrap_for_dlpack(sx_uint8),
-        epsilon,
-        pad_16x,
-        hi_first,
-        stream_ptr,
-    )
+    stream_ptr = _raw_stream(x)
+    if _can_use_raw_ptr(x, per_tensor_scale, qx, sx_uint8):
+        _C.quantize_nvfp4_ptr(
+            x.data_ptr(),
+            per_tensor_scale.data_ptr(),
+            qx.data_ptr(),
+            sx_uint8.data_ptr(),
+            num_rows,
+            num_cols,
+            orig_rows,
+            orig_cols,
+            epsilon,
+            DTYPE_TO_CODE[x.dtype],
+            hi_first,
+            stream_ptr,
+        )
+    else:
+        # Reshape scalar to 1D for nanobind compatibility
+        if per_tensor_scale.dim() == 0:
+            per_tensor_scale = per_tensor_scale.reshape(1)
+        _C.quantize_nvfp4(
+            _wrap_for_dlpack(x),
+            _wrap_for_dlpack(per_tensor_scale),
+            _wrap_for_dlpack(qx),
+            _wrap_for_dlpack(sx_uint8),
+            epsilon,
+            pad_16x,
+            hi_first,
+            stream_ptr,
+        )
 
     # View uint8 scales as float8_e4m3fn before returning
     sx = sx_uint8.view(torch.float8_e4m3fn)
@@ -787,24 +856,35 @@ def dequantize_nvfp4(
     num_cols = num_cols_packed * 2  # Each uint8 contains 2 FP4 values
 
     output = torch.empty((num_rows, num_cols), device=qx.device, dtype=output_type)
-
-    # Reshape scalar to 1D for nanobind compatibility
-    if per_tensor_scale.dim() == 0:
-        per_tensor_scale = per_tensor_scale.reshape(1)
-
-    block_scales_uint8 = block_scales.view(torch.uint8)
     output_dtype_code = DTYPE_TO_CODE[output_type]
-    stream_ptr = torch.cuda.current_stream(qx.device).cuda_stream
+    stream_ptr = _raw_stream(qx)
+    if _can_use_raw_ptr(qx, per_tensor_scale, block_scales, output):
+        _C.dequantize_nvfp4_ptr(
+            qx.data_ptr(),
+            per_tensor_scale.data_ptr(),
+            block_scales.data_ptr(),
+            output.data_ptr(),
+            num_rows,
+            num_cols,
+            output_dtype_code,
+            hi_first,
+            stream_ptr,
+        )
+    else:
+        # Reshape scalar to 1D for nanobind compatibility
+        if per_tensor_scale.dim() == 0:
+            per_tensor_scale = per_tensor_scale.reshape(1)
 
-    _C.dequantize_nvfp4(
-        _wrap_for_dlpack(qx),
-        _wrap_for_dlpack(per_tensor_scale),
-        _wrap_for_dlpack(block_scales_uint8),
-        _wrap_for_dlpack(output),
-        output_dtype_code,
-        hi_first,
-        stream_ptr,
-    )
+        block_scales_uint8 = block_scales.view(torch.uint8)
+        _C.dequantize_nvfp4(
+            _wrap_for_dlpack(qx),
+            _wrap_for_dlpack(per_tensor_scale),
+            _wrap_for_dlpack(block_scales_uint8),
+            _wrap_for_dlpack(output),
+            output_dtype_code,
+            hi_first,
+            stream_ptr,
+        )
 
     return output
 
@@ -815,20 +895,38 @@ def quantize_int8_rowwise(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize tensor to INT8 with per-row scales (for activations)."""
     orig_shape = x.shape
-    x_2d = x.reshape(-1, x.shape[-1]).contiguous()
-    q_2d = torch.empty_like(x_2d, dtype=torch.int8)
-    scales_2d = torch.empty((x_2d.shape[0], 1), dtype=torch.float32, device=x.device)
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+    is_2d_contig = x.dim() == 2 and x.is_contiguous()
+    x_2d = x if is_2d_contig else x.reshape(-1, x.shape[-1]).contiguous()
+    m, k = x_2d.shape
+    q_2d = torch.empty((m, k), dtype=torch.int8, device=x.device)
+    scales_2d = torch.empty((m, 1), dtype=torch.float32, device=x.device)
+    stream_ptr = _raw_stream(x)
+    stoch = stochastic_rounding is not None and stochastic_rounding > 0
+    seed = int(stochastic_rounding or 0)
+    if _can_use_raw_ptr(x_2d, q_2d, scales_2d):
+        _C.quantize_int8_rowwise_ptr(
+            x_2d.data_ptr(),
+            q_2d.data_ptr(),
+            scales_2d.data_ptr(),
+            m,
+            k,
+            DTYPE_TO_CODE[x_2d.dtype],
+            stoch,
+            seed,
+            stream_ptr,
+        )
+    else:
+        _C.quantize_int8_rowwise(
+            _wrap_for_dlpack(x_2d),
+            _wrap_for_dlpack(q_2d),
+            _wrap_for_dlpack(scales_2d),
+            stoch,
+            seed,
+            stream_ptr,
+        )
 
-    _C.quantize_int8_rowwise(
-        _wrap_for_dlpack(x_2d),
-        _wrap_for_dlpack(q_2d),
-        _wrap_for_dlpack(scales_2d),
-        stochastic_rounding is not None and stochastic_rounding > 0,
-        int(stochastic_rounding or 0),
-        stream_ptr,
-    )
-
+    if is_2d_contig:
+        return q_2d, scales_2d
     return q_2d.reshape(orig_shape), scales_2d.reshape(*orig_shape[:-1], 1)
 
 
@@ -1041,13 +1139,27 @@ def _cublas_int8_mm(x: torch.Tensor, weight: torch.Tensor, stream_ptr: int) -> t
         weight = _pad_2d_rows(_pad_2d_cols(weight, padded_k), padded_n)
 
     out = torch.empty((padded_m, padded_n), dtype=torch.int32, device=x.device)
-    _C.cublas_gemm_int8(
-        _wrap_for_dlpack(x),
-        _wrap_for_dlpack(weight),
-        _wrap_for_dlpack(out),
-        _wrap_for_dlpack(get_cublas_workspace()),
-        stream_ptr,
-    )
+    ws = get_cublas_workspace()
+    if _can_use_raw_ptr(x, weight, out, ws):
+        _C.cublas_gemm_int8_ptr(
+            x.data_ptr(),
+            weight.data_ptr(),
+            out.data_ptr(),
+            padded_m,
+            padded_n,
+            x.shape[1],
+            ws.data_ptr(),
+            ws.numel(),
+            stream_ptr,
+        )
+    else:
+        _C.cublas_gemm_int8(
+            _wrap_for_dlpack(x),
+            _wrap_for_dlpack(weight),
+            _wrap_for_dlpack(out),
+            _wrap_for_dlpack(ws),
+            stream_ptr,
+        )
     if padded_m != m or padded_n != n:
         return out[:m, :n].contiguous()
     return out
@@ -1795,7 +1907,7 @@ def dequantize_int8_simple_dtype(q: torch.Tensor, scale: torch.Tensor, output_dt
     scale = scale.to(device=q.device, dtype=torch.float32).contiguous()
     output_dtype = DTYPE_CODE_TO_DTYPE[output_dtype_code]
     output = torch.empty(q.shape, dtype=output_dtype, device=q.device)
-    stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
+    stream_ptr = _raw_stream(q)
     _C.dequantize_int8_simple(
         _wrap_for_dlpack(q),
         _wrap_for_dlpack(scale.reshape(-1)),
@@ -1936,16 +2048,32 @@ def quantize_mxfp8(
 
     scale_rows = roundup(num_rows, 128)
     scale_cols = roundup(num_cols // 32, 4)
-    sx_uint8 = torch.zeros((scale_rows, scale_cols), device=x.device, dtype=torch.uint8)
+    if scale_rows == num_rows and scale_cols == num_cols // 32:
+        sx_uint8 = torch.empty((scale_rows, scale_cols), device=x.device, dtype=torch.uint8)
+    else:
+        sx_uint8 = torch.zeros((scale_rows, scale_cols), device=x.device, dtype=torch.uint8)
 
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
-    _C.quantize_mxfp8(
-        _wrap_for_dlpack(x),
-        _wrap_for_dlpack(qx),
-        _wrap_for_dlpack(sx_uint8),
-        pad_32x,
-        stream_ptr,
-    )
+    stream_ptr = _raw_stream(x)
+    if _can_use_raw_ptr(x, qx, sx_uint8):
+        _C.quantize_mxfp8_ptr(
+            x.data_ptr(),
+            qx.data_ptr(),
+            sx_uint8.data_ptr(),
+            num_rows,
+            num_cols,
+            orig_rows,
+            orig_cols,
+            DTYPE_TO_CODE[x.dtype],
+            stream_ptr,
+        )
+    else:
+        _C.quantize_mxfp8(
+            _wrap_for_dlpack(x),
+            _wrap_for_dlpack(qx),
+            _wrap_for_dlpack(sx_uint8),
+            pad_32x,
+            stream_ptr,
+        )
 
     # View uint8 scales as float8_e8m0fnu before returning
     sx = sx_uint8.view(torch.float8_e8m0fnu)
@@ -2123,7 +2251,7 @@ def fp16_linear(
 
     if not weight.is_contiguous():
         weight = weight.contiguous()
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+    stream_ptr = _raw_stream(x)
     out = torch.empty((m, n), dtype=torch.float16, device=x.device)
     bias_arg = (_gemm_vector_arg(bias, x.device, torch.float16) if bias is not None
                 else _empty_cuda_tensor(x.device, torch.float16))
@@ -2231,7 +2359,7 @@ def int8_linear(
     x_2d = x if x.dim() == 2 and x.is_contiguous() else x.reshape(-1, x.shape[-1]).contiguous()
     if not weight.is_contiguous():
         weight = weight.contiguous()
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+    stream_ptr = _raw_stream(x)
 
     # Only the fused ConvRot quantizer can absorb the activation; every other
     # route applies it eagerly here and proceeds unchanged, so all paths agree.
@@ -2261,7 +2389,7 @@ def int8_linear(
     # paths run; every other route applies it eagerly here so all paths agree.
     fused_residual_done = False
 
-    def _gemv_residual_args():
+    def _gemv_residual_tensors():
         # the GEMV epilogue takes residual [1, n] and scale [n] in the output dtype;
         # anything broadcast is left to the eager addcmul in _finish
         nonlocal fused_residual_done
@@ -2269,8 +2397,8 @@ def int8_linear(
                 or residual.numel() != n or residual_scale.numel() != n):
             return None, None
         fused_residual_done = True
-        return (_wrap_for_dlpack(residual.reshape(1, n).contiguous()),
-                _wrap_for_dlpack(_gemm_vector_arg(residual_scale, x.device, out_dtype)))
+        return (residual.reshape(1, n).contiguous(),
+                _gemm_vector_arg(residual_scale, x.device, out_dtype))
 
     def _finish(o):
         if not fused_residual_done:
@@ -2309,28 +2437,60 @@ def int8_linear(
             act_weight_arg = _empty_cuda_tensor(x.device, x_2d.dtype)
         weight_scale = _int8_weight_scale_arg(weight_scale, x.device)
         out = torch.empty((1, n), dtype=out_dtype, device=x.device)
-        bias_arg = bias if bias is not None else _empty_cuda_tensor(x.device, out_dtype)
-        if bias is not None and (bias.device != x.device or bias.dtype != out_dtype or not bias.is_contiguous()):
+        has_bias = bias is not None
+        bias_arg = bias if has_bias else _empty_cuda_tensor(x.device, out_dtype)
+        if has_bias and (bias.device != x.device or bias.dtype != out_dtype or not bias.is_contiguous()):
             bias_arg = bias.to(device=x.device, dtype=out_dtype).contiguous()
-        resid_arg, resid_scale_arg = _gemv_residual_args()
-        _C.int8_linear_m1(
-            _wrap_for_dlpack(x_2d),
-            _wrap_for_dlpack(x_qdata),
-            _wrap_for_dlpack(x_scale),
-            _wrap_for_dlpack(weight),
-            _wrap_for_dlpack(weight_scale),
-            _wrap_for_dlpack(bias_arg),
-            _wrap_for_dlpack(out),
-            output_dtype_code,
-            convrot,
-            convrot_groupsize,
-            _input_act_code(input_act),
-            _wrap_for_dlpack(act_weight_arg),
-            float(input_act_eps),
-            stream_ptr,
-            residual=resid_arg,
-            residual_scale=resid_scale_arg,
-        )
+        resid_t, resid_scale_t = _gemv_residual_tensors()
+        if (
+            _can_use_raw_ptr(x_2d, x_qdata, x_scale, weight, weight_scale, bias_arg, out, act_weight_arg)
+            and (resid_t is None or _can_use_raw_ptr(resid_t, resid_scale_t))
+        ):
+            _C.int8_linear_m1_ptr(
+                x_2d.data_ptr(),
+                x_qdata.data_ptr(),
+                x_scale.data_ptr(),
+                weight.data_ptr(),
+                weight_scale.data_ptr(),
+                bias_arg.data_ptr() if has_bias else 0,
+                out.data_ptr(),
+                n,
+                k,
+                weight_scale.numel(),
+                has_bias,
+                DTYPE_TO_CODE[x_2d.dtype],
+                output_dtype_code,
+                DTYPE_TO_CODE[bias_arg.dtype] if has_bias else output_dtype_code,
+                convrot,
+                convrot_groupsize,
+                _input_act_code(input_act),
+                act_weight_arg.data_ptr() if act_weight_arg.numel() > 0 else 0,
+                float(input_act_eps),
+                resid_t.data_ptr() if resid_t is not None else 0,
+                resid_scale_t.data_ptr() if resid_scale_t is not None else 0,
+                stream_ptr,
+            )
+        else:
+            resid_arg = _wrap_for_dlpack(resid_t) if resid_t is not None else None
+            resid_scale_arg = _wrap_for_dlpack(resid_scale_t) if resid_scale_t is not None else None
+            _C.int8_linear_m1(
+                _wrap_for_dlpack(x_2d),
+                _wrap_for_dlpack(x_qdata),
+                _wrap_for_dlpack(x_scale),
+                _wrap_for_dlpack(weight),
+                _wrap_for_dlpack(weight_scale),
+                _wrap_for_dlpack(bias_arg),
+                _wrap_for_dlpack(out),
+                output_dtype_code,
+                convrot,
+                convrot_groupsize,
+                _input_act_code(input_act),
+                _wrap_for_dlpack(act_weight_arg),
+                float(input_act_eps),
+                stream_ptr,
+                residual=resid_arg,
+                residual_scale=resid_scale_arg,
+            )
         return _finish(out)
 
     # cuBLAS INT8 GEMM requires row-wise quantized activations and tensor-wise quantized weights.
@@ -2377,14 +2537,27 @@ def int8_linear(
                 _wrap_for_dlpack(x_qdata), _wrap_for_dlpack(x_scale), _wrap_for_dlpack(out), stream_ptr)
             if used:
                 return _finish(out)
-        _C.quantize_int8_rowwise(
-            _wrap_for_dlpack(x_2d),
-            _wrap_for_dlpack(x_qdata),
-            _wrap_for_dlpack(x_scale),
-            False,
-            0,
-            stream_ptr,
-        )
+        if _can_use_raw_ptr(x_2d, x_qdata, x_scale):
+            _C.quantize_int8_rowwise_ptr(
+                x_2d.data_ptr(),
+                x_qdata.data_ptr(),
+                x_scale.data_ptr(),
+                m,
+                k,
+                DTYPE_TO_CODE[x_2d.dtype],
+                False,
+                0,
+                stream_ptr,
+            )
+        else:
+            _C.quantize_int8_rowwise(
+                _wrap_for_dlpack(x_2d),
+                _wrap_for_dlpack(x_qdata),
+                _wrap_for_dlpack(x_scale),
+                False,
+                0,
+                stream_ptr,
+            )
 
     if (m == 1 and k % 4 == 0) or (m == 2 and k % 16 == 0):
         # The two-row kernel uses 16-byte loads, including for contiguous views.
@@ -2392,25 +2565,51 @@ def int8_linear(
             weight = weight.clone()
         weight_scale = _int8_weight_scale_arg(weight_scale, x.device)
         out = torch.empty((m, n), dtype=out_dtype, device=x.device)
-        bias_arg = bias if bias is not None else _empty_cuda_tensor(x.device, out_dtype)
-        if bias is not None and (bias.device != x.device or bias.dtype != out_dtype or not bias.is_contiguous()):
+        has_bias = bias is not None
+        bias_arg = bias if has_bias else _empty_cuda_tensor(x.device, out_dtype)
+        if has_bias and (bias.device != x.device or bias.dtype != out_dtype or not bias.is_contiguous()):
             bias_arg = bias.to(device=x.device, dtype=out_dtype).contiguous()
         if m == 1:
-            resid_arg, resid_scale_arg = _gemv_residual_args()
+            resid_t, resid_scale_t = _gemv_residual_tensors()
         else:
-            resid_arg = resid_scale_arg = None
-        _C.int8_gemv_dequant(
-            _wrap_for_dlpack(x_qdata),
-            _wrap_for_dlpack(weight),
-            _wrap_for_dlpack(x_scale),
-            _wrap_for_dlpack(weight_scale),
-            _wrap_for_dlpack(bias_arg),
-            _wrap_for_dlpack(out),
-            output_dtype_code,
-            stream_ptr,
-            residual=resid_arg,
-            residual_scale=resid_scale_arg,
-        )
+            resid_t = resid_scale_t = None
+        if (
+            _can_use_raw_ptr(x_qdata, weight, x_scale, weight_scale, bias_arg, out)
+            and (resid_t is None or _can_use_raw_ptr(resid_t, resid_scale_t))
+        ):
+            _C.int8_gemv_dequant_ptr(
+                x_qdata.data_ptr(),
+                weight.data_ptr(),
+                x_scale.data_ptr(),
+                weight_scale.data_ptr(),
+                bias_arg.data_ptr() if has_bias else 0,
+                out.data_ptr(),
+                m,
+                n,
+                k,
+                weight_scale.numel(),
+                has_bias,
+                output_dtype_code,
+                DTYPE_TO_CODE[bias_arg.dtype] if has_bias else output_dtype_code,
+                resid_t.data_ptr() if resid_t is not None else 0,
+                resid_scale_t.data_ptr() if resid_scale_t is not None else 0,
+                stream_ptr,
+            )
+        else:
+            resid_arg = _wrap_for_dlpack(resid_t) if resid_t is not None else None
+            resid_scale_arg = _wrap_for_dlpack(resid_scale_t) if resid_scale_t is not None else None
+            _C.int8_gemv_dequant(
+                _wrap_for_dlpack(x_qdata),
+                _wrap_for_dlpack(weight),
+                _wrap_for_dlpack(x_scale),
+                _wrap_for_dlpack(weight_scale),
+                _wrap_for_dlpack(bias_arg),
+                _wrap_for_dlpack(out),
+                output_dtype_code,
+                stream_ptr,
+                residual=resid_arg,
+                residual_scale=resid_scale_arg,
+            )
         return _finish(out)
 
     out = torch.empty((m, n), dtype=out_dtype, device=x.device)
@@ -2436,7 +2635,8 @@ def int8_linear(
 
     used_cutlass = False
     if (
-        not _DISABLE_CUTLASS_INT8
+        _HAS_CUTLASS
+        and not _DISABLE_CUTLASS_INT8
         and out_dtype == torch.bfloat16
         and weight_scale.numel() == 1
         and m >= 1024
@@ -2461,7 +2661,8 @@ def int8_linear(
         x_qdata.get_device(),
     )
     if (
-        not used_cutlass
+        _HAS_CUTLASS
+        and not used_cutlass
         and not prefer_cublas_fallback
         and not _DISABLE_CUTLASS_INT8
         and _cuda_device_supports_cutlass_int8_dequant(x_qdata)
@@ -2502,15 +2703,32 @@ def int8_linear(
     if not used_cutlass:
         # Fallback: cuBLAS int8 GEMM (int32) + separate dequant kernel.
         out_int32 = _cublas_int8_mm(x_qdata, weight, stream_ptr)
-        _C.dequantize_int8_linear(
-            _wrap_for_dlpack(out_int32),
-            _wrap_for_dlpack(x_scale),
-            _wrap_for_dlpack(weight_scale),
-            _wrap_for_dlpack(bias_arg),
-            _wrap_for_dlpack(out),
-            output_dtype_code,
-            stream_ptr,
-        )
+        has_bias = bias is not None
+        if _can_use_raw_ptr(out_int32, x_scale, weight_scale, bias_arg, out):
+            _C.dequantize_int8_linear_ptr(
+                out_int32.data_ptr(),
+                x_scale.data_ptr(),
+                weight_scale.data_ptr(),
+                bias_arg.data_ptr() if has_bias else 0,
+                out.data_ptr(),
+                m,
+                n,
+                weight_scale.numel(),
+                has_bias,
+                output_dtype_code,
+                DTYPE_TO_CODE[bias_arg.dtype] if has_bias else output_dtype_code,
+                stream_ptr,
+            )
+        else:
+            _C.dequantize_int8_linear(
+                _wrap_for_dlpack(out_int32),
+                _wrap_for_dlpack(x_scale),
+                _wrap_for_dlpack(weight_scale),
+                _wrap_for_dlpack(bias_arg),
+                _wrap_for_dlpack(out),
+                output_dtype_code,
+                stream_ptr,
+            )
 
     return _finish(out)
 
@@ -3070,19 +3288,34 @@ def na3d(
     k = k.contiguous()
     v = v.contiguous()
     out = torch.empty_like(q)
-    stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
-    _C.na3d(
-        _wrap_for_dlpack(q),
-        _wrap_for_dlpack(k),
-        _wrap_for_dlpack(v),
-        _wrap_for_dlpack(out),
-        batch, t, h, w, nh, hd,
-        int(kernel_size[0]), int(kernel_size[1]), int(kernel_size[2]),
-        int(causal[0]), int(causal[1]), int(causal[2]),
-        float(scale),
-        DTYPE_TO_CODE[q.dtype],
-        stream_ptr,
-    )
+    stream_ptr = _raw_stream(q)
+    dtype_code = DTYPE_TO_CODE[q.dtype]
+    if _can_use_raw_ptr(q, k, v, out):
+        _C.na3d_ptr(
+            q.data_ptr(),
+            k.data_ptr(),
+            v.data_ptr(),
+            out.data_ptr(),
+            batch, t, h, w, nh, hd,
+            int(kernel_size[0]), int(kernel_size[1]), int(kernel_size[2]),
+            int(causal[0]), int(causal[1]), int(causal[2]),
+            float(scale),
+            dtype_code,
+            stream_ptr,
+        )
+    else:
+        _C.na3d(
+            _wrap_for_dlpack(q),
+            _wrap_for_dlpack(k),
+            _wrap_for_dlpack(v),
+            _wrap_for_dlpack(out),
+            batch, t, h, w, nh, hd,
+            int(kernel_size[0]), int(kernel_size[1]), int(kernel_size[2]),
+            int(causal[0]), int(causal[1]), int(causal[2]),
+            float(scale),
+            dtype_code,
+            stream_ptr,
+        )
     return out
 
 
@@ -3108,7 +3341,7 @@ def window_attention(
     k = k.contiguous()
     v = v.contiguous()
     out = torch.empty_like(q)
-    stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
+    stream_ptr = _raw_stream(q)
     _C.window_attention(
         _wrap_for_dlpack(q),
         _wrap_for_dlpack(k),
@@ -3331,7 +3564,7 @@ def sol_attn(
         batch, t, h, d,
         float(tau), float(scale),
         sb[0], sb[1], sq[0], sq[1],
-        torch.cuda.current_stream(q.device).cuda_stream,
+        _raw_stream(q),
         key_bias=None if kb is None else _wrap_for_dlpack(kb),
         block_len=None if block_len is None else _wrap_for_dlpack(block_len),
         tail=ktail, token_aug=int(token_aug), q_offset=int(q_offset),
@@ -3783,45 +4016,64 @@ def _ws_block_means(ws, p, bh, lengths):
     return qm, _ws_ksums(ws, p, bh), vm.transpose(1, 2).float() / lengths.view(1, -1, 1)
 
 
-def _adaln_impl(kernel, x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float):
+def _adaln_impl(kernel, subtract_mean: bool, x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float):
     orig_shape = x.shape
-    d = x.shape[-1]
-    n = x.numel() // d
-
-    x_flat = x.reshape(n, d)
-    if not x_flat.is_contiguous():
-        x_flat = x_flat.contiguous()
+    is_2d_contig = x.dim() == 2 and x.is_contiguous()
+    if is_2d_contig:
+        n, d = orig_shape
+        x_flat = x
+    else:
+        d = orig_shape[-1]
+        n = x.numel() // d
+        x_flat = x.reshape(n, d)
+        if not x_flat.is_contiguous():
+            x_flat = x_flat.contiguous()
 
     scale_flat, scale_group = adaln_prep_modulation(scale, x, n, d)
     shift_flat, shift_group = adaln_prep_modulation(shift, x, n, d)
 
     out_flat = torch.empty_like(x_flat)
     dtype_code = DTYPE_TO_CODE[x.dtype]
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+    stream_ptr = _raw_stream(x)
+    if _can_use_raw_ptr(x_flat, scale_flat, shift_flat, out_flat):
+        _C.adaln_ptr(
+            x_flat.data_ptr(),
+            scale_flat.data_ptr(),
+            shift_flat.data_ptr(),
+            out_flat.data_ptr(),
+            n,
+            d,
+            scale_group,
+            shift_group,
+            eps,
+            dtype_code,
+            subtract_mean,
+            stream_ptr,
+        )
+    else:
+        kernel(
+            _wrap_for_dlpack(x_flat),
+            _wrap_for_dlpack(scale_flat),
+            _wrap_for_dlpack(shift_flat),
+            _wrap_for_dlpack(out_flat),
+            n,
+            d,
+            scale_group,
+            shift_group,
+            eps,
+            dtype_code,
+            stream_ptr,
+        )
 
-    kernel(
-        _wrap_for_dlpack(x_flat),
-        _wrap_for_dlpack(scale_flat),
-        _wrap_for_dlpack(shift_flat),
-        _wrap_for_dlpack(out_flat),
-        n,
-        d,
-        scale_group,
-        shift_group,
-        eps,
-        dtype_code,
-        stream_ptr,
-    )
-
-    return out_flat.reshape(orig_shape)
+    return out_flat if is_2d_contig else out_flat.reshape(orig_shape)
 
 
 def adaln(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    return _adaln_impl(_C.adaln, x, scale, shift, eps)
+    return _adaln_impl(_C.adaln, True, x, scale, shift, eps)
 
 
 def rms_adaln(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    return _adaln_impl(_C.rms_adaln, x, scale, shift, eps)
+    return _adaln_impl(_C.rms_adaln, False, x, scale, shift, eps)
 
 
 _INT32_MAX = 2**31 - 1
@@ -4400,7 +4652,34 @@ def _apply_rope1_cuda(
     if not split_half:
         freqs_cis = trim_rope_freqs(x, freqs_cis)
     x_out = x if inplace else torch.empty_like(x)
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+    stream_ptr = _raw_stream(x)
+    if (
+        x.ndim == 4
+        and freqs_cis.ndim == 6
+        and _can_use_raw_ptr(x, freqs_cis, x_out)
+        and (freqs_cis.shape[0] in (1, x.shape[0]))
+        and (freqs_cis.shape[1] in (1, x.shape[1]))
+        and (freqs_cis.shape[2] in (1, x.shape[2]))
+        and freqs_cis.shape[3] == x.shape[3] // 2
+        and freqs_cis.shape[4] == 2
+        and freqs_cis.shape[5] == 2
+    ):
+        q_s0, q_s1, q_s2, q_s3 = x.stride()
+        qo_s0, qo_s1, qo_s2, qo_s3 = x_out.stride()
+        fs0, fs1, fs2, fs3, fs4, fs5 = freqs_cis.stride()
+        _C.apply_rope_ptr(
+            x.data_ptr(), 0, freqs_cis.data_ptr(), x_out.data_ptr(), 0,
+            x.shape[0], x.shape[1], x.shape[2], x.shape[3],
+            freqs_cis.shape[0], freqs_cis.shape[1], freqs_cis.shape[2],
+            q_s0, q_s1, q_s2, q_s3,
+            0, 0, 0, 0,
+            qo_s0, qo_s1, qo_s2, qo_s3,
+            0, 0, 0, 0,
+            fs0, fs1, fs2, fs3, fs4, fs5,
+            DTYPE_TO_CODE[x.dtype], DTYPE_TO_CODE[freqs_cis.dtype],
+            False, split_half, stream_ptr,
+        )
+        return x_out
 
     _C.apply_rope(
         _wrap_for_dlpack(x),
@@ -4433,7 +4712,38 @@ def _apply_rope_cuda(
         freqs_cis = trim_rope_freqs(xq, freqs_cis)
     xq_out = xq if inplace else torch.empty_like(xq)
     xk_out = xk if inplace else torch.empty_like(xk)
-    stream_ptr = torch.cuda.current_stream(xq.device).cuda_stream
+    stream_ptr = _raw_stream(xq)
+    if (
+        xq.shape == xk.shape
+        and xq.dtype == xk.dtype
+        and xq.ndim == 4
+        and freqs_cis.ndim == 6
+        and _can_use_raw_ptr(xq, xk, freqs_cis, xq_out, xk_out)
+        and (freqs_cis.shape[0] in (1, xq.shape[0]))
+        and (freqs_cis.shape[1] in (1, xq.shape[1]))
+        and (freqs_cis.shape[2] in (1, xq.shape[2]))
+        and freqs_cis.shape[3] == xq.shape[3] // 2
+        and freqs_cis.shape[4] == 2
+        and freqs_cis.shape[5] == 2
+    ):
+        q_s0, q_s1, q_s2, q_s3 = xq.stride()
+        k_s0, k_s1, k_s2, k_s3 = xk.stride()
+        qo_s0, qo_s1, qo_s2, qo_s3 = xq_out.stride()
+        ko_s0, ko_s1, ko_s2, ko_s3 = xk_out.stride()
+        fs0, fs1, fs2, fs3, fs4, fs5 = freqs_cis.stride()
+        _C.apply_rope_ptr(
+            xq.data_ptr(), xk.data_ptr(), freqs_cis.data_ptr(), xq_out.data_ptr(), xk_out.data_ptr(),
+            xq.shape[0], xq.shape[1], xq.shape[2], xq.shape[3],
+            freqs_cis.shape[0], freqs_cis.shape[1], freqs_cis.shape[2],
+            q_s0, q_s1, q_s2, q_s3,
+            k_s0, k_s1, k_s2, k_s3,
+            qo_s0, qo_s1, qo_s2, qo_s3,
+            ko_s0, ko_s1, ko_s2, ko_s3,
+            fs0, fs1, fs2, fs3, fs4, fs5,
+            DTYPE_TO_CODE[xq.dtype], DTYPE_TO_CODE[freqs_cis.dtype],
+            True, split_half, stream_ptr,
+        )
+        return xq_out, xk_out
 
     _C.apply_rope(
         _wrap_for_dlpack(xq),
@@ -4536,7 +4846,25 @@ def _rms_rope1_cuda(
     assert _native_rms_rope_layout(x, freqs_cis, extension_op="rms_rope1") is not None
 
     out = x if inplace else torch.empty_like(x)
-    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+    stream_ptr = _raw_stream(x)
+    if _can_use_raw_ptr(x, freqs_cis, scale, out):
+        q_s0, q_s1, q_s2, q_s3 = x.stride()
+        qo_s0, qo_s1, qo_s2, qo_s3 = out.stride()
+        fs0, fs1, fs2, fs3, fs4, fs5 = freqs_cis.stride()
+        _C.rms_rope_ptr(
+            x.data_ptr(), 0, freqs_cis.data_ptr(), scale.data_ptr(), 0, out.data_ptr(), 0,
+            x.shape[0], x.shape[1], x.shape[2], x.shape[3], x.shape[3],
+            freqs_cis.shape[0], freqs_cis.shape[1], freqs_cis.shape[2],
+            q_s0, q_s1, q_s2, q_s3,
+            0, 0, 0, 0,
+            qo_s0, qo_s1, qo_s2, qo_s3,
+            0, 0, 0, 0,
+            fs0, fs1, fs2, fs3, fs4, fs5,
+            scale.stride(0), 0,
+            epsilon, DTYPE_TO_CODE[x.dtype], DTYPE_TO_CODE[freqs_cis.dtype], DTYPE_TO_CODE[scale.dtype],
+            False, split_half, stream_ptr,
+        )
+        return out
     _C.rms_rope1(
         _wrap_for_dlpack(x),
         _wrap_for_dlpack(freqs_cis),
@@ -4585,7 +4913,35 @@ def _rms_rope_cuda(
 
     q_out = q if inplace else torch.empty_like(q)
     k_out = k if inplace else torch.empty_like(k)
-    stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
+    stream_ptr = _raw_stream(q)
+    if (
+        q.shape == k.shape
+        and q_scale.dtype == k_scale.dtype
+        and _can_use_raw_ptr(q, k, freqs_cis, q_scale, k_scale, q_out, k_out)
+    ):
+        hd = q.shape[3]
+        rot = rot_dim if rot_dim > 0 else hd
+        q_s0, q_s1, q_s2, q_s3 = q.stride()
+        k_s0, k_s1, k_s2, k_s3 = k.stride()
+        qo_s0, qo_s1, qo_s2, qo_s3 = q_out.stride()
+        ko_s0, ko_s1, ko_s2, ko_s3 = k_out.stride()
+        fs0, fs1, fs2, fs3, fs4, fs5 = freqs_cis.stride()
+        _C.rms_rope_ptr(
+            q.data_ptr(), k.data_ptr(), freqs_cis.data_ptr(),
+            q_scale.data_ptr(), k_scale.data_ptr(),
+            q_out.data_ptr(), k_out.data_ptr(),
+            q.shape[0], q.shape[1], q.shape[2], hd, rot,
+            freqs_cis.shape[0], freqs_cis.shape[1], freqs_cis.shape[2],
+            q_s0, q_s1, q_s2, q_s3,
+            k_s0, k_s1, k_s2, k_s3,
+            qo_s0, qo_s1, qo_s2, qo_s3,
+            ko_s0, ko_s1, ko_s2, ko_s3,
+            fs0, fs1, fs2, fs3, fs4, fs5,
+            q_scale.stride(0), k_scale.stride(0),
+            epsilon, DTYPE_TO_CODE[q.dtype], DTYPE_TO_CODE[freqs_cis.dtype], DTYPE_TO_CODE[q_scale.dtype],
+            True, split_half, stream_ptr,
+        )
+        return q_out, k_out
     native_op = _C.rms_rope if q.shape == k.shape else _C.rms_rope_gqa
     native_op(
         _wrap_for_dlpack(q),
