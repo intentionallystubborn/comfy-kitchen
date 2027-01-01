@@ -17,3 +17,7 @@ uv.lock
 .idea/
 *.pyd
 *.so
+
+# Local benchmark snapshots
+benchmarks/out/
+
